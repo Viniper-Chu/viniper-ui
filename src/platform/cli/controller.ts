@@ -1,3 +1,4 @@
+import { errorMessage } from "../../core/runtime-error-contracts";
 import {
   AppSnapshot,
   RuntimeEvent,
@@ -928,10 +929,11 @@ export class CliController {
 
   private async showSchedules(): Promise<void> {
     await this.refreshSnapshot();
-    const definitions = this.requiredSnapshot().scheduler.definitions;
+    const scheduler = this.requiredSnapshot().scheduler;
     this.emit("schedules", {
-      runtimeScope: this.requiredSnapshot().scheduler.runtimeScope,
-      items: definitions.map((definition) => ({
+      runtimeScope: scheduler.runtimeScope,
+      ...(scheduler.lastError ? { lastError: scheduler.lastError } : {}),
+      items: scheduler.definitions.map((definition) => ({
         id: definition.id,
         name: definition.name,
         enabled: definition.enabled,
@@ -941,7 +943,7 @@ export class CliController {
         nextRun: definition.nextRunAt === undefined ? "" : new Date(definition.nextRunAt).toISOString(),
         lastRunAt: definition.lastRunAt ?? null,
         status: definition.status ?? (definition.enabled ? "active" : "paused"),
-        previews: (this.requiredSnapshot().scheduler.previews?.[definition.id] ?? []).map((preview) => ({
+        previews: (scheduler.previews?.[definition.id] ?? []).map((preview) => ({
           at: preview.at,
           source: preview.source,
         })),
@@ -1607,9 +1609,6 @@ function stringValue(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function permissionSelectionLabel(selection: Extract<CliCommand, { kind: "permission" }>["selection"]): string {
   return {

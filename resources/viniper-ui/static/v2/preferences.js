@@ -6,6 +6,31 @@ export function readingSize(id) {
   return ({xs: "13px", sm: "14px", normal: "15px", lg: "17px", xl: "19px"})[id] || "15px";
 }
 
+const systemColors = matchMedia("(prefers-color-scheme: dark)");
+
+function setReadingAppearance(target, theme, size) {
+  const followsSystem = !theme || theme === "system";
+  target.dataset.theme = (followsSystem ? systemColors.matches : theme === "dark") ? "dark" : "light";
+  target.style.setProperty("--chat-size", readingSize(size));
+}
+
+export function applyTheme(appearance) {
+  setReadingAppearance(document.documentElement, appearance.theme, appearance.font_size);
+  const palette = getComputedStyle(document.documentElement);
+  window.viniperDesktop
+    ?.setTitlebarTheme({
+      color: palette.getPropertyValue("--bg").trim(),
+      symbolColor: palette.getPropertyValue("--ink").trim(),
+    })
+    .catch(() => {});
+}
+
+systemColors.addEventListener("change", () => {
+  const saved = state.status?.settings?.appearance || {};
+  if (!saved.theme || saved.theme === "system") applyTheme(saved);
+  if (baseline && form().elements.theme.value === "system") previewAppearance();
+});
+
 export function preferenceFields() {
   return Array.from(document.querySelectorAll("#settings-fields [data-pref]"), row => {
     const panel = row.closest('[role="tabpanel"]');
@@ -74,32 +99,85 @@ export function selectSettingsSection(id) {
     document.getElementById(tab.dataset.settingsSection).hidden = !selected;
   }
 }
+function versionReview(panel, title, savedLabel, apply) {
+  panel.append(document.querySelector("#version-review").content.cloneNode(true));
+  panel.setAttribute("aria-label", title);
+  panel.querySelector("h3").textContent = title;
+  panel.querySelector('[data-version-choice="saved"]').textContent = savedLabel;
+  let saved = null;
+  function show(value) {
+    saved = value;
+    panel.hidden = value === null;
+    panel.querySelector("pre").textContent = Array.isArray(value) ? value.join("\n") : value ?? "";
+  }
+  function resolve(useSaved) {
+    if (saved === null) return;
+    const current = saved;
+    show(null);
+    apply(current, useSaved);
+  }
+  panel.addEventListener("click", event => {
+    const button = event.target.closest("[data-version-choice]");
+    if (button) resolve(button.dataset.versionChoice === "saved");
+  });
+  return {show, resolve, get pending() { return saved !== null; }};
+}
+
 let services = [];
 let serviceModels = {};
 export function editModelService(id) {
   if (!services.length) return ui.toast("模型服务目录尚未就绪", true);
   const choices = services.map(s => `<option value="${escape(s.id)}" ${s.id === id ? "selected" : ""}>${escape(s.label)}</option>`).join("");
+  let original;
   ui.dialog("模型服务", `<label class="field">服务<select name="service">${choices}</select></label>
     <label class="field">模型 ID<textarea name="models" rows="3" placeholder="每行一个模型 ID"></textarea></label>
+    <section class="edit-conflict" hidden></section>
     <label class="field">API 密钥<input type="password" name="credential" autocomplete="new-password" placeholder="留空保留现有密钥"></label>
     <p class="room-note" id="service-endpoint"></p>`,
     {label:"保存服务",onSubmit:async data => {
-      const service = data.get("service"), models = [...new Set(data.get("models").trim().split(/\s+/).filter(Boolean))];
+      const service = data.get("service"), models = data.get("models").trim().split(/\s+/).filter(Boolean);
       const key = data.get("credential").trim();
-      if (key) {
-        const saved = await window.viniperDesktop?.saveProviderSecret(service === "deepseek" ? "discussion" : "service-" + service, key);
-        if (!saved?.ok) throw new Error("请在桌面应用中保存服务密钥");
+      const {models:input, service:select, credential} = form.elements;
+      input.readOnly = select.disabled = credential.readOnly = true;
+      try {
+        const result = await api("/api/model-services/" + encodeURIComponent(service), {method:"PUT",body:{models,original}});
+        original = serviceModels[service] = result.models;
+        input.value = original.join("\n");
+        renderServices();
+        if (key) {
+          const saved = await window.viniperDesktop?.saveProviderSecret(service === "deepseek" ? "discussion" : "service-" + service, key);
+          if (!saved?.ok) throw new Error("模型列表已保存，请在桌面应用中保存服务密钥");
+          credential.value = "";
+        }
+        await ui.loadStatus();
+      } catch (error) {
+        if (error.status === 409 && Array.isArray(error.current)) {
+          serviceModels[service] = error.current;
+          renderServices();
+          review.show(error.current);
+          input.setCustomValidity("请先核对已保存的列表");
+        }
+        throw error;
+      } finally {
+        input.readOnly = select.disabled = credential.readOnly = false;
       }
-      await api("/api/model-services/" + encodeURIComponent(service), {method:"PUT",body:{models}});
-      serviceModels[service] = models;
-      renderServices();
-      await ui.loadStatus();
     }});
   const form = document.querySelector("#dialog form");
+  const review = versionReview(form.querySelector(".edit-conflict"), "已保存的模型列表", "采用已保存列表", (saved, useSaved) => {
+    original = saved;
+    if (useSaved) form.elements.models.value = saved.join("\n");
+    form.elements.models.setCustomValidity("");
+    form.querySelector("[role=alert]")?.remove();
+    form.elements.models.focus();
+  });
   function select() {
     const id = form.elements.service.value;
-    form.elements.models.value = (serviceModels[id] || []).join("\n");
+    original = serviceModels[id] || [];
+    form.elements.models.value = original.join("\n");
+    form.elements.models.setCustomValidity("");
     form.elements.credential.value = "";
+    form.querySelector("[role=alert]")?.remove();
+    review.show(null);
     document.querySelector("#service-endpoint").textContent = services.find(s => s.id === id)?.endpoint || "";
   }
   form.elements.service.onchange = select; select();
@@ -109,6 +187,12 @@ function renderServices() {
     `<button type="button" class="preferences-service" data-model-service="${escape(s.id)}" title="编辑服务模型"><span>${escape(s.label)}</span><small>${serviceModels[s.id].length} 个模型</small>${icon("arrowRight")}</button>`).join("");
 }
 let baseline = null;
+const instructionReview = versionReview(document.querySelector("#instruction-conflict"), "当前磁盘版本", "采用磁盘版本", (saved, useSaved) => {
+  baseline.instructions = saved;
+  if (useSaved) form().elements.instructions.value = saved;
+  syncSettings();
+  form().elements.instructions.focus();
+});
 let pending = null;
 let saving = false;
 const form = () => document.querySelector("#settings-form");
@@ -175,6 +259,7 @@ async function readSettings() {
     document.querySelector("#cloud-endpoint").textContent = cloud.endpoint || "—";
     form.elements["discussion-key"].placeholder = cloud.configured ? "已安全保存 · 可在会话中选择" : "保存后可用于云端会话和群聊";
     baseline = values;
+    instructionReview.show(null);
     fields.disabled = false;
     document.querySelector("#browse-workdir").hidden = !window.viniperDesktop?.chooseProject;
     syncSettings();
@@ -194,9 +279,7 @@ function changed() {
 function previewAppearance() {
   const preview = document.querySelector("#reading-preview");
   const {theme} = form().elements;
-  const dark = theme.value === "dark" || (theme.value === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
-  preview.dataset.theme = dark ? "dark" : "light";
-  preview.style.setProperty("--preview-size", readingSize(form().elements["font-size"].value));
+  setReadingAppearance(preview, theme.value, form().elements["font-size"].value);
   if (!preview.querySelector(".preview-answer").hasChildNodes()) {
     preview.querySelector(".preview-answer").innerHTML = globalThis.ViniperMarkdown.render("由 $f(x)=(x-1)^2$ 可知，当 $x=1$ 时，函数取得最小值 $0$。");
   }
@@ -208,7 +291,7 @@ export function syncSettings(message) {
   result().textContent = message ?? (dirty ? "有未保存的更改" : "");
   form().querySelector(".form-actions").hidden = !dirty && !result().textContent;
   const save = form().querySelector("[type=submit]");
-  save.disabled = !dirty || saving;
+  save.disabled = !dirty || saving || instructionReview.pending;
   save.hidden = !dirty && !saving;
   save.dataset.hint = saving ? "正在保存更改" : dirty ? "保存各分区已修改的设置" : "没有需要保存的更改";
   form().querySelector("[data-action=discard-settings]").hidden = !dirty || saving;
@@ -217,12 +300,13 @@ export function syncSettings(message) {
 
 export function discardSettings() {
   if (!baseline || saving) return;
+  instructionReview.resolve(true);
   for (const [name, value] of Object.entries(baseline)) form().elements[name].value = value;
   syncSettings();
 }
 
 export async function saveSettings() {
-  if (!baseline || saving || !changed().length) return;
+  if (!baseline || saving || instructionReview.pending || !changed().length) return;
   const fields = [...changed()];
   const values = form().elements;
   saving = true;
@@ -258,8 +342,16 @@ export async function saveSettings() {
       if (preferences.includes("model-id")) state.model = values["model-id"].value;
     }
     if (fields.includes("instructions")) {
-      await api("/api/agent-instructions", { method: "PUT", body: { mode: "viniper", content: values.instructions.value } });
-      baseline.instructions = values.instructions.value;
+      try {
+        await api("/api/agent-instructions", {method:"PUT", body:{mode:"viniper",content:values.instructions.value,original:baseline.instructions}});
+        baseline.instructions = values.instructions.value;
+      } catch (error) {
+        if (error.status === 409 && typeof error.current === "string") {
+          instructionReview.show(error.current);
+          selectSettingsSection("instruction-settings");
+        }
+        throw error;
+      }
     }
     await ui.loadStatus();
     result().textContent = "设置已保存";

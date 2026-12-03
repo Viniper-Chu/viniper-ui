@@ -1,3 +1,4 @@
+import { errorMessage } from "../../core/runtime-error-contracts";
 import { ProjectInstructionSnapshot } from "../../core/instruction-contracts";
 import { ProjectInstructionSource } from "../../core/ports";
 
@@ -18,7 +19,7 @@ export class ProjectInstructionService implements ProjectInstructionLoader {
     try {
       read = await this.source.readCanonical(workingDirectory);
     } catch (error) {
-      const message = `AGENTS.md 读取失败：${error instanceof Error ? error.message : String(error)}`;
+      const message = `AGENTS.md 读取失败：${errorMessage(error)}`;
       return {
         status: {
           status: "error",

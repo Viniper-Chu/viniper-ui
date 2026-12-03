@@ -1,6 +1,11 @@
+import { errorMessage } from "../../../core/runtime-error-contracts";
+import { toolResultFingerprint } from "../../tools/result-identity";
+import { type ReviewExecutionPlan, ReviewProgress } from "../../review/execution-plan";
+export { type ReviewExecutionPlan, ReviewNoProgressError } from "../../review/execution-plan";
+import { cloneJson } from "../../../core/json-snapshot";
 import { replaceBranchTables, verifiedBranchTables } from "../../math/branch-table";
 import { setImmediate as yieldToHost } from "node:timers/promises";
-import { ActivityRecord, AgentIterationLimit, RuntimeEventType, RuntimePlanSnapshot, ToolRequest } from "../../../core/contracts";
+import { ActivityRecord, AgentIterationLimit, RuntimeEventType, ToolRequest } from "../../../core/contracts";
 import {
   ProviderContentItem,
   ProviderEvent,
@@ -65,16 +70,6 @@ export interface AgentToolLoopOptions {
   providerRetryDelayMs?: number | ((retryNumber: number) => number);
 }
 
-export interface ReviewExecutionPlan {
-  id: string;
-  checkpointId: string;
-  steps: Array<{
-    id: string;
-    title: string;
-    status: "pending" | "in_progress" | "completed" | "blocked";
-  }>;
-}
-
 /**
  * Narrow internal seam shared by normal Provider tool calls and Code Mode
  * SDK subcalls.  A subcall must re-enter this pipeline instead of calling a
@@ -98,7 +93,7 @@ export type ToolDispatchOptions = Pick<AgentToolLoopOptions,
   | "resourceCoordinator"
   | "artifactService"
   | "runId"
-  | "emit">;
+  | "emit"> & { provider?: ModelProvider };
 
 export interface AgentToolLoopResult {
   assistantText: string;
@@ -126,12 +121,6 @@ export class ProviderFinalAnswerMissingError extends Error {
   }
 }
 
-export class ReviewNoProgressError extends Error {
-  constructor(readonly checkpointId: string, readonly fingerprint: string) {
-    super(`规划检查点 ${checkpointId} 出现等价只读动作且没有新产物或计划推进；已停止下一次 Provider 请求。`);
-  }
-}
-
 class ProviderRequestBudget {
   private started = 0;
 
@@ -149,14 +138,13 @@ export async function runAgentToolLoop(options: AgentToolLoopOptions): Promise<A
   const maxRounds = options.maxRounds ?? 24;
   const requestBudget = new ProviderRequestBudget(options.maxProviderRequests ?? maxRounds);
   const frozenTools = [...(options.frozenRunContext?.toolDescriptors ?? options.request.tools)];
-  const history = clone(options.request.history);
+  const history = cloneJson(options.request.history);
   const completedToolResults = new Map<string, ProviderToolResultItem>();
-  const reviewFingerprints = new Set<string>();
+  const review = options.reviewPlan ? new ReviewProgress(options.reviewPlan, (type, payload) => options.emit(type, payload)) : undefined;
   const repeatedReads = new Map<string, number>();
   let stagnant: string | undefined;
   let successfulReadCalls = 0;
   const readPaths = new Set<string>();
-  let reviewNoProgress: { checkpointId: string; fingerprint: string } | undefined;
   let completeText = "";
   let verified = false;
   let retryingAnswer = false;
@@ -166,31 +154,24 @@ export async function runAgentToolLoop(options: AgentToolLoopOptions): Promise<A
   let verifiedEvidence: string[] = [];
   let branchTables: string[] = [];
 
-  if (options.reviewPlan) {
-    await options.emit("plan.updated", { plan: projectReviewPlan(options.reviewPlan) });
-    await options.emit("run.checkpoint", {
-      phase: "review",
-      status: "started",
-      reviewPlan: clone(options.reviewPlan),
-    });
-  }
+  if (review) await review.publishCheckpoint();
 
   let round = 1;
   for (; maxRounds === "unlimited" || round <= maxRounds; round += 1) {
     throwIfCancelled(options.signal);
     if (stagnant) throw new Error(`工具 ${stagnant} 连续返回相同结果且没有进展，已停止续轮。请依据现有结果调整操作。`);
-    if (reviewNoProgress) {
+    if (review?.stalled) {
       await options.emit("interaction.requested", {
         ...activity({
-        kind: "error",
-        title: "规划无进展，已停止续轮",
-        detail: `检查点 ${reviewNoProgress.checkpointId} 重复了等价只读动作；未继续请求 Provider。`,
-        status: "failed",
-        now: options.now,
+          kind: "error",
+          title: "规划无进展，已停止续轮",
+          detail: `检查点 ${review.stalled.checkpointId} 重复了等价只读动作；未继续请求 Provider。`,
+          status: "failed",
+          now: options.now,
         }),
         reason: "review_no_progress",
       });
-      throw new ReviewNoProgressError(reviewNoProgress.checkpointId, reviewNoProgress.fingerprint);
+      throw review.stalled;
     }
     const preStep = await options.lifecycle?.dispatch("run/pre-step", {
       runId: options.runId ?? `standalone-${options.request.sessionId}`,
@@ -223,16 +204,15 @@ export async function runAgentToolLoop(options: AgentToolLoopOptions): Promise<A
       verifiedEvidence = [];
       branchTables = [];
       stagnant = undefined;
-      reviewNoProgress = undefined;
       repeatedReads.clear();
-      reviewFingerprints.clear();
+      review?.clearReadHistory();
     }
     const isLocalModel = Boolean(options.provider.runtimePolicyFor?.(options.request.selectedModel));
     // M4: On local models (Inkling/llama.cpp), tool declarations sit at the very front of the Jinja
     // prompt. Keep tools + tool_choice:"none" and append trailing writer instructions instead of
     // wiping tools or slicing out tool-call turns, preserving the entire KV prefix across rounds.
     const stepTools = verified && !isLocalModel ? [] : frozenTools;
-    let requestHistory = clone(history);
+    let requestHistory = cloneJson(history);
     if (verified) {
       if (!isLocalModel) {
         const lastUser = requestHistory.map(entry => entry.role).lastIndexOf("user");
@@ -317,13 +297,15 @@ export async function runAgentToolLoop(options: AgentToolLoopOptions): Promise<A
             reasoningText = event.item.text;
             reasoningItemId = event.item.itemId;
             break;
-          case "tool-call.completed":
-            toolCalls.push(clone(event.call));
-            roundItems.push(clone(event.call));
+          case "tool-call.completed": {
+            const call = cloneJson(event.call);
+            toolCalls.push(call);
+            roundItems.push(call);
             break;
+          }
           case "continuation.updated":
           case "model-step.completed":
-            roundItems.push(clone(event.item));
+            roundItems.push(cloneJson(event.item));
             break;
           default:
             break;
@@ -347,7 +329,7 @@ export async function runAgentToolLoop(options: AgentToolLoopOptions): Promise<A
             ...(round === reasoningRecoveryRound && ["high", "xhigh", "max"].includes(String(options.request.reasoning || "")) ? { reasoning: "low" } : {}),
             ...(verified && !arithmeticOnly && !isLocalModel ? { reasoning: "none" } : {}),
             ...(verified && isLocalModel ? { toolChoice: "none" as const } : {}),
-            tools: clone(stepTools),
+            tools: cloneJson(stepTools),
             frozenRunContext: options.frozenRunContext,
             history: requestHistory,
           }, stepSignal),
@@ -390,6 +372,11 @@ export async function runAgentToolLoop(options: AgentToolLoopOptions): Promise<A
         throw error;
       }
       if (!providerResult.ok) throw providerResult.error;
+      // A protocol can announce truncation after a complete-looking tool block.
+      // Commit the round disposition before persisting or executing any of its calls.
+      if (incompleteOutput) {
+        for (const call of toolCalls) call.argumentsError = "output-limit";
+      }
       if (verified && (rawToolMarkup || toolCalls.length)) {
         if (retryingAnswer) throw new Error("模型在书面解答阶段重复返回工具调用，本题尚未形成完整解答。");
         retryingAnswer = true;
@@ -425,7 +412,7 @@ export async function runAgentToolLoop(options: AgentToolLoopOptions): Promise<A
         const assistantEntry: ProviderHistoryEntry = {
           id: newId("provider-assistant"),
           role: "assistant",
-          items: clone(roundItems),
+          items: cloneJson(roundItems),
         };
         history.push(assistantEntry);
         await options.appendHistory([assistantEntry]);
@@ -440,10 +427,7 @@ export async function runAgentToolLoop(options: AgentToolLoopOptions): Promise<A
           continue;
         }
         if (!roundText.trim()) throw new ProviderFinalAnswerMissingError(round);
-        if (options.reviewPlan) {
-          completeReviewPlan(options.reviewPlan);
-          await options.emit("plan.updated", { plan: projectReviewPlan(options.reviewPlan) });
-        }
+        if (review) await review.finish();
         return { assistantText: completeText, rounds: round };
       }
       if (round === maxRounds) {
@@ -459,10 +443,10 @@ export async function runAgentToolLoop(options: AgentToolLoopOptions): Promise<A
 
       let onlySilentArithmetic = options.finishRoomArithmetic && !roundText.trim();
       for (const call of toolCalls) {
-        const previous = completedToolResults.get(call.callId);
+        const previous = call.argumentsError ? undefined : completedToolResults.get(call.callId);
         let result: ProviderToolResultItem;
         try {
-          result = previous ? clone(previous) : stepController.signal.aborted
+          result = previous ? cloneJson(previous) : stepController.signal.aborted
             ? toolResult(call, "用户已引导当前任务，此操作未执行。请按最新引导继续。", true)
             : await dispatchToolCall(call, { ...options, signal: stepSignal }, stepTools);
         } catch (error) {
@@ -486,7 +470,7 @@ export async function runAgentToolLoop(options: AgentToolLoopOptions): Promise<A
         if (!stepController.signal.aborted && !repeatedArithmetic && options.noProgressLimit && options.toolRegistry.has(call.name)) {
           const tool = options.toolRegistry.get(call.name);
           if (tool.readOnly || result.isError) {
-            const fingerprint = reviewToolFingerprint(call, result);
+            const fingerprint = toolResultFingerprint(call, result);
             const count = (repeatedReads.get(fingerprint) ?? 0) + 1;
             repeatedReads.set(fingerprint, count);
             if (count >= options.noProgressLimit) stagnant = call.name;
@@ -513,8 +497,8 @@ export async function runAgentToolLoop(options: AgentToolLoopOptions): Promise<A
           }
           verifiedEvidence.push("验算输入 " + JSON.stringify(call.arguments) + "\n精确结果 " + result.content);
         }
-        completedToolResults.set(call.callId, clone(result));
-        await options.onToolResult?.(call, clone(result));
+        if (!call.argumentsError) completedToolResults.set(call.callId, cloneJson(result));
+        await options.onToolResult?.(call, cloneJson(result));
         const toolEntry: ProviderHistoryEntry = {
           id: newId("provider-tool"),
           role: "tool",
@@ -522,27 +506,8 @@ export async function runAgentToolLoop(options: AgentToolLoopOptions): Promise<A
         };
         history.push(toolEntry);
         await options.appendHistory([toolEntry]);
-        if (options.reviewPlan && !stepController.signal.aborted) {
-          const tool = options.toolRegistry.has(call.name) ? options.toolRegistry.get(call.name) : undefined;
-          if (tool?.readOnly) {
-            const fingerprint = reviewToolFingerprint(call, result);
-            if (reviewFingerprints.has(fingerprint) && !repeatedArithmetic) {
-              reviewNoProgress = { checkpointId: options.reviewPlan.checkpointId, fingerprint };
-            } else {
-              reviewFingerprints.add(fingerprint);
-            }
-          } else if (tool && !result.isError) {
-            reviewFingerprints.clear();
-            reviewNoProgress = undefined;
-          }
-          if (tool && advanceReviewPlan(options.reviewPlan, tool.readOnly, result.isError === true)) {
-            await options.emit("plan.updated", { plan: projectReviewPlan(options.reviewPlan) });
-            await options.emit("run.checkpoint", {
-              phase: "review",
-              status: "started",
-              reviewPlan: clone(options.reviewPlan),
-            });
-          }
+        if (review && !stepController.signal.aborted && options.toolRegistry.has(call.name)) {
+          await review.observeTool(call, result, options.toolRegistry.get(call.name).readOnly, repeatedArithmetic);
         }
         if (options.signal.aborted) throw new Error("当前运行已取消。");
       }
@@ -557,75 +522,6 @@ export async function runAgentToolLoop(options: AgentToolLoopOptions): Promise<A
   }
 
   return { assistantText: completeText, rounds: round - 1 };
-}
-
-function advanceReviewPlan(plan: ReviewExecutionPlan, readOnly: boolean, failed: boolean): boolean {
-  const current = plan.steps.find((step) => step.id === plan.checkpointId);
-  if (!current) return false;
-  if (failed) {
-    current.status = "blocked";
-    return true;
-  }
-  // These are execution phases, not a counter of successful tools. Several
-  // edits still belong to execution; only a later read can begin verification.
-  const inspect = plan.steps.find((step) => step.id === "inspect");
-  const execute = plan.steps.find((step) => step.id === "execute");
-  const verify = plan.steps.find((step) => step.id === "verify");
-  if (!readOnly && inspect && execute && verify) {
-    inspect.status = "completed";
-    execute.status = "in_progress";
-    verify.status = "pending";
-    plan.checkpointId = execute.id;
-    return true;
-  }
-  if (readOnly && current.id === execute?.id && current.status === "in_progress" && verify) {
-    execute.status = "completed";
-    verify.status = "in_progress";
-    plan.checkpointId = verify.id;
-    return true;
-  }
-  if (readOnly && current !== execute && current.status === "blocked") {
-    current.status = "in_progress";
-    return true;
-  }
-  return false;
-}
-
-function projectReviewPlan(plan: ReviewExecutionPlan): RuntimePlanSnapshot {
-  return {
-    explanation: "自动审核项目内动作；越界或高风险动作会被拒绝。进度依据工具结果更新，未核验的步骤保留待完成。",
-    steps: plan.steps.map((step) => ({ id: step.id, step: step.title, status: step.status })),
-  };
-}
-
-function completeReviewPlan(plan: ReviewExecutionPlan): void {
-  const current = plan.steps.find((step) => step.id === plan.checkpointId);
-  if (current?.status === "in_progress" && current.id !== "execute") current.status = "completed";
-}
-
-function reviewToolFingerprint(call: ProviderToolCallItem, result: ProviderToolResultItem): string {
-  let content = result.content.replace(/中间内容已存入受管产物 [^，]+，可按范围续读/gu, "中间内容已存入受管产物，可按范围续读");
-  try {
-    const value = JSON.parse(content);
-    if (call.name === "terminal.run") {
-      content = stableJson({ ok: value.ok, status: value.status, exitCode: value.exitCode,
-        stdout: value.stdout?.preview, stderr: value.stderr?.preview, error: value.error });
-    } else if (call.name === "file.image.analyze") {
-      content = stableJson({ ok: value.ok, path: value.path, text: value.text, error: value.error });
-    }
-  } catch { /* Plain text and spilled receipts retain their actual content. */ }
-  return `${call.name}:${stableJson(call.arguments)}:${content}`;
-}
-
-function stableJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
-  if (value && typeof value === "object") {
-    return `{${Object.entries(value as Record<string, unknown>)
-      .sort(([left], [right]) => left.localeCompare(right, "en"))
-      .map(([key, entry]) => `${JSON.stringify(key)}:${stableJson(entry)}`)
-      .join(",")}}`;
-  }
-  return JSON.stringify(value);
 }
 
 export async function dispatchToolCall(
@@ -740,7 +636,7 @@ export async function dispatchToolCall(
     summary: call.argumentsText || JSON.stringify(call.arguments),
     readOnly: tool.readOnly,
     scope: tool.authorizationScope ?? "computer",
-    input: clone(call.arguments),
+    input: cloneJson(call.arguments),
     authorizationIdentity: owner ? `${owner}@${options.extensionSnapshot?.[owner]?.version ?? options.frozenRunContext?.extensions[owner]?.version ?? "unknown"}` : "built-in",
   };
   const permissionPolicy = options.permissionPolicy ?? new PermissionPolicy("fail-closed", options.now);
@@ -762,7 +658,7 @@ export async function dispatchToolCall(
     id: activityId,
     kind: "tool",
     title: tool.description,
-    input: clone(call.arguments),
+    input: cloneJson(call.arguments),
     detail: immediateResolution && options.request.permissionMode === "review"
       ? `${request.summary}\n${permissionDecisionDetail(immediateResolution)}`
       : request.summary,
@@ -834,6 +730,12 @@ export async function dispatchToolCall(
   let waitActivityId: string | undefined;
   try {
     throwIfCancelled(options.signal);
+    const onProviderActivity = (event: import("../../../core/provider-contracts").ProviderActivityEvent) => options.emit(event.kind, event);
+    const provider = options.provider;
+    const model = options.request.selectedModel;
+    const analyzeImage = call.name === "file.image.analyze" && provider?.analyzeImage && provider.runtimePolicyFor?.(model)?.visionEnabled
+      ? (image: string, prompt: string) => provider.analyzeImage!({ model, image, prompt, reasoning: options.request.reasoning }, options.signal, onProviderActivity)
+      : undefined;
     const executionContext = {
       engineId,
       sessionId: options.request.sessionId,
@@ -845,7 +747,7 @@ export async function dispatchToolCall(
       extensionSnapshot: options.extensionSnapshot,
       frozenRunContext: options.frozenRunContext,
       codeSubcallInvoker: options.codeSubcallInvoker,
-      onProviderActivity: (event: import("../../../core/provider-contracts").ProviderActivityEvent) => options.emit(event.kind, event),
+      analyzeImage, onProviderActivity,
       providerSnapshot: {
         providerId: options.request.profileId,
         profileId: options.request.profileId,
@@ -920,20 +822,20 @@ export async function dispatchToolCall(
     if (result.cancelled) await options.emit("tool.cancelled", {
       activityId,
       result: displayText,
-      ...(result.presentation ? { presentation: clone(result.presentation) } : {}),
+      ...(result.presentation ? { presentation: cloneJson(result.presentation) } : {}),
     });
     else if (result.isError) await options.emit("tool.failed", {
       activityId,
       result: displayText,
-      ...(result.presentation ? { presentation: clone(result.presentation) } : {}),
+      ...(result.presentation ? { presentation: cloneJson(result.presentation) } : {}),
     });
     else await options.emit("tool.completed", {
       activityId,
       result: displayText,
-      ...(result.presentation ? { presentation: clone(result.presentation) } : {}),
+      ...(result.presentation ? { presentation: cloneJson(result.presentation) } : {}),
     });
     const finalResult = toolResult(call, modelText, result.isError === true || result.cancelled === true);
-    if (result.providerUsage) finalResult.providerUsage = clone(result.providerUsage);
+    if (result.providerUsage) finalResult.providerUsage = cloneJson(result.providerUsage);
     const resultDecision = await options.lifecycle?.dispatch("tool/result", {
       runId: executionContext.runId,
       sessionId: executionContext.sessionId,
@@ -951,7 +853,7 @@ export async function dispatchToolCall(
       await options.emit("tool.cancelled", { activityId, result: "当前运行已取消。" });
       throw error;
     }
-    const message = `工具执行失败：${error instanceof Error ? error.message : String(error)}`;
+    const message = `工具执行失败：${errorMessage(error)}`;
     await options.emit("tool.failed", { activityId, result: message });
     return toolResult(call, message, true);
   } finally {
@@ -1012,8 +914,8 @@ function appendAdjacentReasoning(
 
 function replaceReasoning(items: ProviderContentItem[], item: ProviderReasoningItem): void {
   const index = [...items].reverse().findIndex((candidate) => candidate.type === "reasoning");
-  if (index < 0) items.push(clone(item));
-  else items[items.length - 1 - index] = clone(item);
+  if (index < 0) items.push(cloneJson(item));
+  else items[items.length - 1 - index] = cloneJson(item);
 }
 
 function activity(input: {
@@ -1042,8 +944,4 @@ function activity(input: {
     ...(input.input ? { input: input.input } : {}),
     createdAt: input.now(),
   };
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
 }

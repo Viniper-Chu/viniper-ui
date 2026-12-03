@@ -1,11 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import fs, { readFileSync } from "node:fs";
+import { clearEncryptedRecord, readEncryptedRecords, updateEncryptedRecords } from "../../src/platform/security/encrypted-records.js";
+import { SafeStorageSecretVault } from "../../src/platform/security/safe-storage-secret-vault";
 import path from "node:path";
 import { runInNewContext } from "node:vm";
 
 const main = readFileSync("resources/viniper-ui/desktop/main.js", "utf8");
-const start = main.indexOf("function readEncryptedRecords(");
+const start = main.indexOf("async function secureStorageAvailable(");
 const end = main.indexOf("\nasync function startSecretBroker(", start);
 assert.ok(start >= 0 && end > start);
 const refs = { viniper: "provider.deepseek", claude: "provider.anthropic.api-key" };
@@ -16,8 +18,21 @@ function deferred<T>() {
   const promise = new Promise<T>((done) => { resolve = done; });
   return { promise, resolve };
 }
+const scratch = new Set<string>();
+test.after(() => { for (const root of scratch) fs.rmSync(root, { recursive: true, force: true }); });
 function fixture(overrides: Record<string, any> = {}, nativeCredentialVault: any = null) {
-  const files = new Map<string, string>();
+  const maintenance = path.resolve("codex", "运行残留");
+  fs.mkdirSync(maintenance, { recursive: true });
+  const root = fs.mkdtempSync(path.join(maintenance, "desktop-vault-"));
+  scratch.add(root);
+  const local = (name: string) => path.join(root, path.posix.relative("/fixture", name));
+  const files = {
+    get: (name: string) => fs.existsSync(local(name)) ? readFileSync(local(name), "utf8") : undefined,
+    set(name: string, content: string) {
+      fs.mkdirSync(path.dirname(local(name)), { recursive: true });
+      fs.writeFileSync(local(name), content);
+    },
+  };
   const writes: string[] = [];
   let syncCalls = 0;
   const syncForbidden = () => { syncCalls++; throw new Error("sync Keychain must not be retried"); };
@@ -30,17 +45,16 @@ function fixture(overrides: Record<string, any> = {}, nativeCredentialVault: any
   };
   const api: any = runInNewContext(`${main.slice(start, end)}; ({ secureStorageAvailable, decryptSafeValue, encryptSafeValue, readSecureSecret, writeSecureSecret, writeSecureSecretRef, migrateSecureVault, secureSecretMetadata })`, {
     Buffer, path, Object, String, Error, SECRET_REFS_BY_MODE: refs, safeStorage, nativeCredentialVault,
-    secureVaultPath: () => target, legacySecureVaultPath: () => legacy,
-    app: { getPath: () => "/fixture/current" },
-    fs: {
-      existsSync: (name: string) => files.has(name),
-      readFileSync: (name: string) => { if (!files.has(name)) throw new Error("ENOENT"); return files.get(name); },
-      writeFileSync: (name: string, content: string) => { writes.push(name); files.set(name, content); },
-      mkdirSync() {},
-      copyFileSync: (from: string, to: string) => files.set(to, files.get(from)!),
-    },
+    secureVaultPath: () => local(target), legacySecureVaultPath: () => local(legacy),
+    app: { getPath: () => local("/fixture/current") },
+    fs, readEncryptedRecords, clearEncryptedRecord,
+    updateEncryptedRecords: (file: string, edit: (records: Record<string, unknown>) => void | false) =>
+      updateEncryptedRecords(file, records => {
+        if (edit(records) === false) return false;
+        writes.push(file);
+      }),
   });
-  return { api, files, writes, safeStorage, syncCalls: () => syncCalls };
+  return { api, files, local, writes, safeStorage, syncCalls: () => syncCalls };
 }
 
 test("Keychain authorization can remain pending while the main event loop responds", async () => {
@@ -190,4 +204,79 @@ test("legacy migration preserves a newer save while authorization is pending", a
   encryption.resolve("vpk1:older-migration");
   assert.equal(await reading, "dummy-fixture-value");
   assert.equal(JSON.parse(ctx.files.get(target)!)[refs.viniper], "vpk1:newer-save");
+});
+
+test("saving to a damaged vault leaves the original bytes available for recovery", async () => {
+  for (const original of ['{"existing":', "[]", "null"]) {
+    const ctx = fixture();
+    ctx.files.set(target, original);
+    await assert.rejects(ctx.api.writeSecureSecret("viniper", "synthetic-value"), /安全存储/u);
+    assert.equal(ctx.files.get(target), original);
+  }
+});
+
+test("a failed vault replacement preserves ciphertext and removes its temporary file", async t => {
+  const ctx = fixture();
+  const original = JSON.stringify({ [refs.claude]: "opaque-other" });
+  ctx.files.set(target, original);
+  t.mock.method(fs, "renameSync", () => { throw new Error("simulated replacement failure"); });
+  await assert.rejects(ctx.api.writeSecureSecret("viniper", "dummy"), /安全存储文件无法保存/u);
+  assert.equal(ctx.files.get(target), original);
+  assert.deepEqual(fs.readdirSync(path.dirname(ctx.local(target))), ["secrets.enc.json"]);
+});
+
+test("the standalone vault and desktop preserve each other's records during delayed re-encryption", async () => {
+  const ctx = fixture();
+  const encrypted = deferred<Buffer>();
+  const entered = deferred<void>();
+  const original = Buffer.from("old-format").toString("base64");
+  ctx.files.set(target, JSON.stringify({ [refs.viniper]: original, future: { retained: true } }));
+  const storage = { ...ctx.safeStorage, isEncryptionAvailable: () => true,
+    decryptStringAsync: async () => ({ result: "synthetic", shouldReEncrypt: true }),
+    encryptStringAsync: () => { entered.resolve(); return encrypted.promise; },
+  };
+  const standalone = new SafeStorageSecretVault(ctx.local(target), storage);
+  const pending = standalone.readSecret(refs.viniper);
+  await entered.promise;
+  await ctx.api.writeSecureSecret("viniper", "dummy-newer-save");
+  await ctx.api.writeSecureSecret("claude", "dummy-other");
+  const saved = ctx.files.get(target);
+  encrypted.resolve(Buffer.from("stale-re-encryption"));
+  assert.equal(await pending, "synthetic");
+  assert.equal(ctx.files.get(target), saved);
+  assert.deepEqual(JSON.parse(saved!).future, { retained: true });
+  if (process.platform !== "win32") assert.equal(fs.statSync(ctx.local(target)).mode & 0o777, 0o600);
+  await standalone.deleteSecret(refs.claude);
+  assert.deepEqual(JSON.parse(ctx.files.get(target)!), { [refs.viniper]: JSON.parse(saved!)[refs.viniper], [refs.claude]: null, future: { retained: true } });
+});
+
+test("an explicit clear stays cleared across legacy import, status reads and re-opening the store", async () => {
+  const ctx = fixture();
+  const archived = JSON.stringify({ [refs.viniper]: "old-opaque", [refs.claude]: "other-opaque" });
+  ctx.files.set(legacy, archived);
+  assert.equal((await ctx.api.writeSecureSecret("viniper", "")).ok, true);
+  const standalone = new SafeStorageSecretVault(ctx.local(target), { ...ctx.safeStorage, isEncryptionAvailable: () => true });
+  assert.equal(await standalone.isConfigured(refs.viniper), false);
+  await standalone.deleteSecret(refs.viniper);
+  assert.equal(ctx.api.secureSecretMetadata(refs.viniper).configured, false);
+  assert.equal(await ctx.api.readSecureSecret(refs.viniper), null);
+  assert.equal(await ctx.api.readSecureSecret(refs.claude), "dummy-fixture-value");
+  assert.equal(ctx.files.get(legacy), archived);
+  assert.equal((await ctx.api.writeSecureSecret("viniper", "dummy-replacement")).ok, true);
+  assert.equal(await standalone.isConfigured(refs.viniper), true);
+});
+
+test("clearing during legacy decryption prevents the delayed import from restoring the record", async () => {
+  const started = deferred<void>();
+  const value = deferred<{ result: string }>();
+  const ctx = fixture({ decryptStringAsync: () => { started.resolve(); return value.promise; } });
+  ctx.files.set(legacy, JSON.stringify({ [refs.viniper]: "old-opaque" }));
+  const importing = ctx.api.migrateSecureVault(refs.viniper);
+  await started.promise;
+  const clearing = ctx.api.writeSecureSecretRef(refs.viniper, "");
+  await clearing;
+  value.resolve({ result: "synthetic-legacy" });
+  await importing;
+  assert.equal(ctx.api.secureSecretMetadata(refs.viniper).configured, false);
+  assert.equal(await ctx.api.readSecureSecret(refs.viniper), null);
 });

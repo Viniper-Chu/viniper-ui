@@ -1,8 +1,11 @@
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { REASONING_LEVELS } from "../../core/reasoning-levels";
+import { isLoopbackHostname } from "../../core/loopback";
 import { ProviderRequest } from "../../core/provider-contracts";
 import { AgentIterationLimit } from "../../core/contracts";
+
+const defaults = require("../../core/local-deployment-defaults.json") as {
+  default_effort: string; budget_tokens: Record<string, number>;
+};
 
 export interface LocalAgentPolicy {
   endpoint: string;
@@ -27,27 +30,31 @@ export interface LocalAgentPolicy {
   visionMaxTokens?: number;
   mathOutputGuidance?: string;
   animatedSvgChunkTokens?: number;
+  preserveReasoningHistory?: boolean;
   thinkingSampling?: { temperature?: number; top_p?: number; top_k?: number };
 }
 
 /** Read only the matching local deployment's public contract, never credentials. */
-export function loadLocalAgentPolicy(endpoint: string, path = process.env.VINIPER_LOCAL_AGENT_PROFILE
-  ?? join(homedir(), "本地模型", "开发维护", "server-profile.json")): LocalAgentPolicy | undefined {
+export function parseLocalAgentPolicy(endpoint: string, readContract: () => string): LocalAgentPolicy | undefined {
   try {
-    const url = new URL(endpoint);
-    if (!["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)) return undefined;
-    const contract = JSON.parse(readFileSync(path, "utf8"));
-    if (!contract.endpoint || normalizeEndpoint(endpoint) !== normalizeEndpoint(contract.endpoint)) return undefined;
+    const requested = deploymentEndpoint(endpoint);
+    if (!requested) return undefined;
+    const contract = JSON.parse(readContract());
+    if (!contract.endpoint || requested !== deploymentEndpoint(contract.endpoint)) return undefined;
     const positive = (value: unknown): value is number => Number.isInteger(value) && Number(value) > 0;
     if (![contract.context_tokens, contract.compaction_trigger_tokens, contract.output_limit].every(positive)
       || !(contract.max_iterations === "unlimited" || positive(contract.max_iterations))
-      || typeof contract.api_model !== "string") return undefined;
+      || typeof contract.api_model !== "string" || !contract.api_model.trim()) return undefined;
     const chunkTokens = contract.task_profiles?.animated_svg?.target_chunk_tokens;
-    const control = contract.thinking_control;
+    const control = contract.thinking_control ?? {};
+    if (typeof control !== "object" || Array.isArray(control)
+      || (control.default != null && typeof control.default !== "string")) return undefined;
+    const budgets = control.budget_tokens ?? defaults.budget_tokens;
+    if (typeof budgets !== "object" || Array.isArray(budgets)) return undefined;
     let nativeEfforts: string[] | undefined;
     const nativeEffortAliases: Record<string, string> = {};
     if (control?.protocol === "reasoning_effort") {
-      nativeEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max"].filter(level =>
+      nativeEfforts = REASONING_LEVELS.filter(level =>
         Array.isArray(control.supported_efforts) && control.supported_efforts.includes(level));
       const aliases = control.effort_aliases;
       if (aliases && typeof aliases === "object" && !Array.isArray(aliases)) {
@@ -60,17 +67,19 @@ export function loadLocalAgentPolicy(endpoint: string, path = process.env.VINIPE
       if (!nativeEfforts.length) return undefined;
     }
     const nativeEffortInTemplate = Boolean(nativeEfforts && control.wire_parameter === "chat_template_kwargs.reasoning_effort");
-    const requestedDefault = control?.default === "off" ? "none" : (nativeEffortAliases[control?.default] ?? control?.default ?? "medium");
+    const requestedDefault = control?.default === "off" ? "none" : (nativeEffortAliases[control?.default] ?? control?.default ?? defaults.default_effort);
+    const efforts = nativeEfforts ?? REASONING_LEVELS.filter(level =>
+      level === "none" || positive(budgets[level] ?? (level === "high" ? budgets.high_and_above : 0)));
     return {
-      endpoint: normalizeEndpoint(endpoint), model: contract.api_model,
+      endpoint: requested, model: contract.api_model,
       contextTokens: contract.context_tokens, compactAtTokens: contract.compaction_trigger_tokens,
       outputTokens: contract.output_limit, maxIterations: contract.max_iterations,
       animatedSvgChunkTokens: positive(chunkTokens) && chunkTokens < contract.output_limit ? chunkTokens : undefined,
-      defaultReasoning: nativeEfforts && !nativeEfforts.includes(requestedDefault) ? nativeEfforts[0] : requestedDefault,
+      defaultReasoning: efforts.includes(requestedDefault) ? requestedDefault : (nativeEfforts?.[0] ?? efforts.at(-1)!),
       nativeEfforts, nativeEffortAliases, nativeEffortInTemplate,
       templateKwargs: nativeEffortInTemplate && contract.chat_template_kwargs && typeof contract.chat_template_kwargs === "object"
         && !Array.isArray(contract.chat_template_kwargs) ? contract.chat_template_kwargs : undefined,
-      reasoningBudgets: contract.thinking_control?.budget_tokens ?? { low: 256, medium: 512, high_and_above: 1024 },
+      reasoningBudgets: { ...budgets },
       templateEfforts: contract.thinking_control?.template_effort,
       reasoningBudgetMessage: typeof contract.thinking_control?.budget_message === "string" ? contract.thinking_control.budget_message : undefined,
       parallelToolCalls: contract.parallel_tool_calls === true,
@@ -80,6 +89,8 @@ export function loadLocalAgentPolicy(endpoint: string, path = process.env.VINIPE
       visionEnabled: contract.vision?.enabled === true,
       visionMaxTokens: positive(contract.vision?.image_max_tokens) ? contract.vision.image_max_tokens : undefined,
       mathOutputGuidance: typeof contract.math_output_guidance === "string" ? contract.math_output_guidance : undefined,
+      preserveReasoningHistory: contract.preserve_reasoning_history === true
+        || (contract.preserve_reasoning_history !== false && Boolean(nativeEffortInTemplate)),
       thinkingSampling: contract.thinking_sampling ? Object.fromEntries(["temperature", "top_p", "top_k"]
         .filter((key) => typeof contract.thinking_sampling[key] === "number")
         .map((key) => [key, contract.thinking_sampling[key]])) : undefined,
@@ -144,7 +155,9 @@ export function requestsProofFieldFirst(text: string): boolean {
   return declarations.length === 1 && /\bproof\b/u.test(declarations[0][1]) && /证明|推导|解|计算|方程|函数|不等式/u.test(prose);
 }
 
-function normalizeEndpoint(endpoint: string): string {
+function deploymentEndpoint(endpoint: string): string | undefined {
   const url = new URL(endpoint);
-  return `${url.origin}${url.pathname.replace(/\/(?:chat\/completions)?\/?$/u, "").replace(/\/$/u, "")}`;
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || !isLoopbackHostname(url.hostname)
+    || url.username || url.password || url.search || url.hash) return undefined;
+  return `${url.origin}${url.pathname.replace(/\/+$/u, "").replace(/\/chat\/completions$/u, "").replace(/\/+$/u, "")}`;
 }

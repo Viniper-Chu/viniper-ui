@@ -1,7 +1,7 @@
 import { FrozenRunContext, FrozenRunContextInput } from "../../core/composition-contracts";
 
 export function freezeRunContext(input: FrozenRunContextInput): FrozenRunContext {
-  return deepFreeze(clone(input)) as FrozenRunContext;
+  return deepFreeze(structuredClone(input)) as FrozenRunContext;
 }
 
 function deepFreeze<T>(value: T): T {
@@ -9,8 +9,4 @@ function deepFreeze<T>(value: T): T {
   Object.freeze(value);
   for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child);
   return value;
-}
-
-function clone<T>(value: T): T {
-  return structuredClone(value);
 }

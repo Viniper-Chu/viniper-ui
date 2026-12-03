@@ -1,3 +1,4 @@
+import { parseLocalAgentPolicy } from "../../../src/features/local-models/local-agent-policy";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ProviderEvent, ProviderRequest } from "../../../src/core/provider-contracts";
@@ -40,16 +41,31 @@ test("auxiliary model activity from an executing tool reaches the owning run", a
     [{ kind: "text.delta", text: "已检查页面" }],
   ]);
   const registry = new ToolRegistry(), events: Array<{ type: string; payload: any }> = [];
+  const request = providerRequest(registry, "auto");
+  const endpoint = "http://127.0.0.1:19930/v1";
+  const client = Object.assign(provider, {
+    runtimePolicyFor: () => parseLocalAgentPolicy(endpoint, () => JSON.stringify({
+      endpoint, api_model: request.selectedModel, context_tokens:8192, compaction_trigger_tokens:6144,
+      output_limit:1024, max_iterations:8, vision:{enabled:true},
+    })),
+    analyzeImage: (async (input, signal, activity) => {
+      assert.equal(input.model, request.selectedModel);
+      assert.equal(input.prompt, "读取题图");
+      assert.equal(signal.aborted, false);
+      await activity?.({kind:"provider.request.started", phase:"local-image", timeoutSeconds:300, inputCount:2048});
+      await activity?.({kind:"provider.activity", phase:"image-output", receivedCharacters:24});
+      return {text:"页面可读"};
+    }) satisfies NonNullable<ModelProvider["analyzeImage"]>,
+  });
   registry.register({ name: "file.image.analyze", description: "image", readOnly: true,
     inputSchema: { type: "object", properties: {} },
     async execute(request, context) {
-      assert.ok(context.onProviderActivity);
-      await context.onProviderActivity({ kind: "provider.request.started", phase: "local-image", timeoutSeconds: 300, inputCount: 2048 });
-      await context.onProviderActivity({ kind: "provider.activity", phase: "image-output", receivedCharacters: 24 });
-      return { toolId: request.id, text: "页面可读" };
+      assert.ok(context.analyzeImage);
+      const answer = await context.analyzeImage("data:image/png;base64,fixture", "读取题图");
+      return { toolId: request.id, text: answer.text };
     },
   });
-  await runAgentToolLoop({ provider, request: providerRequest(registry, "auto"), toolRegistry: registry,
+  await runAgentToolLoop({ provider:client, request: providerRequest(registry, "auto"), toolRegistry: registry,
     signal: new AbortController().signal, now: () => 1, onProviderEvent: async () => {}, appendHistory: async () => {},
     emit: async (type, payload) => { events.push({ type, payload }); },
   });

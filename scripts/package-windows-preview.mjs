@@ -1,9 +1,11 @@
+import { prepareCheckoutOutputs } from "./lib/build-checkout.mjs";
+import { createPortableZip, safeReset, safeRemoveFile } from "./lib/package-artifacts.mjs";
 import { spawnSync } from "node:child_process";
-import { createRequire } from "node:module";
-import { access, cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { brandWindowsExecutable } from "./lib/windows-branding.mjs";
+import { access, cp, mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { stageLegacyUi } from "./stage-legacy-ui.mjs";
+import { requireHarnessBuild, stageLegacyUi } from "./stage-legacy-ui.mjs";
 
 // Windows Preview packaging is intentionally a native electron-builder/NSIS
 // flow. The portable tree remains useful for diagnostics, but Setup is a real
@@ -28,6 +30,8 @@ if (process.platform !== "win32" || process.arch !== "x64") {
   throw new Error(`Windows x64 Preview 只允许在 win32/x64 构建；当前为 ${process.platform}/${process.arch}。`);
 }
 
+await prepareCheckoutOutputs(process.argv.includes("--build"));
+
 const sourcePackage = JSON.parse(await readFile(join(repositoryRoot, "package.json"), "utf8"));
 if (!/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(sourcePackage.version)) {
   throw new Error(`Windows Preview 需要有效语义版本，当前为 ${sourcePackage.version}。`);
@@ -49,7 +53,7 @@ await safeRemoveFile(builderConfigPath, residueRoot);
 
 const electronDistribution = join(repositoryRoot, "node_modules", "electron", "dist");
 await access(join(electronDistribution, "electron.exe"));
-await access(join(repositoryRoot, "dist", "src", "platform", "desktop", "main.js"));
+await requireHarnessBuild(repositoryRoot);
 const electronBuilder = join(desktopRoot, "node_modules", ".bin", "electron-builder.cmd");
 await access(electronBuilder);
 
@@ -105,7 +109,7 @@ await writeFile(join(applicationRoot, "portable-manifest.json"), `${JSON.stringi
 }, null, 2)}\n`, "utf8");
 
 await cp(stagePortable, finalPortable, { recursive: true });
-await createZip(zipPath, outputRoot, portableFolderName);
+createPortableZip(zipPath, outputRoot, portableFolderName, "Windows portable 压缩包创建失败");
 
 // Build Setup directly from the staged self-contained app. A non-one-click
 // per-user NSIS target supports /S /D="<isolated root>" for reversible tests.
@@ -188,56 +192,3 @@ process.stdout.write(`${JSON.stringify({
   archive: zipPath,
   installer: installerPath,
 })}\n`);
-
-async function createZip(target, cwd, folder) {
-  const archive = spawnSync("tar.exe", ["-a", "-c", "-f", target, "-C", cwd, folder], {
-    cwd: repositoryRoot,
-    encoding: "utf8",
-    windowsHide: true,
-  });
-  if (archive.status !== 0) {
-    throw new Error(`Windows portable 压缩包创建失败：${archive.stderr || archive.stdout || "tar.exe 未提供详情"}`);
-  }
-}
-
-async function safeReset(target, expectedParent) {
-  assertDirectChild(target, expectedParent);
-  await rm(target, { recursive: true, force: true });
-}
-
-async function safeRemoveFile(target, expectedParent) {
-  assertDirectChild(target, expectedParent);
-  await rm(target, { force: true });
-}
-
-function assertDirectChild(target, expectedParent) {
-  if (resolve(dirname(target)) !== resolve(expectedParent)) {
-    throw new Error(`拒绝清理非预期路径：${target}`);
-  }
-}
-
-async function brandWindowsExecutable(executable, version) {
-  const { NtExecutable, NtExecutableResource, Resource, Data } = createRequire(join(desktopRoot, "package.json"))("resedit");
-  const image = NtExecutable.from(await readFile(executable));
-  const resources = NtExecutableResource.from(image);
-  const icons = Data.IconFile.from(await readFile(join(repositoryRoot, "assets", "branding", "viniper-harness-circuit-node.ico")));
-  const groups = Resource.IconGroupEntry.fromEntries(resources.entries);
-  const versions = Resource.VersionInfo.fromEntries(resources.entries);
-  if (!groups.length || !versions.length) throw new Error("Windows executable branding requires native icon and version resources.");
-  for (const group of groups) {
-    Resource.IconGroupEntry.replaceIconsForResource(resources.entries, group.id, group.lang, icons.icons.map((item) => item.data));
-  }
-  for (const info of versions) {
-    info.setFileVersion(version);
-    info.setProductVersion(version);
-    for (const language of info.getAvailableLanguages()) {
-      info.setStringValues(language, {
-        FileDescription: "Viniper workstation", ProductName: "Viniper workstation",
-        CompanyName: "Viniper", InternalName: "Viniper workstation", OriginalFilename: "Viniper workstation.exe",
-      });
-    }
-    info.outputToResourceEntries(resources.entries);
-  }
-  resources.outputResource(image);
-  await writeFile(executable, Buffer.from(image.generate()));
-}

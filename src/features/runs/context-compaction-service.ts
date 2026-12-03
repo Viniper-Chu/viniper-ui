@@ -1,5 +1,6 @@
+import { cloneJson } from "../../core/json-snapshot";
 import { ContextCompactionSnapshot, ContextSummaryGeneration, CompactionInput } from "../../core/compaction-contracts";
-import { Phase8Cp3Persistence } from "../../core/ports";
+import { CompactionPersistence } from "../../core/ports";
 import { ProviderHistoryEntry } from "../../core/provider-contracts";
 import { emptyUsage, estimateTokens } from "../telemetry/token-ledger";
 import { newId } from "../../core/ids";
@@ -11,18 +12,18 @@ export class ContextCompactionService {
   private lastStatus: ContextCompactionSnapshot["lastStatus"];
 
   constructor(
-    private readonly persistence?: Phase8Cp3Persistence,
+    private readonly persistence?: CompactionPersistence,
     private readonly generator?: SummaryGenerator,
     private readonly now: () => number = Date.now,
   ) {}
 
   async initialize(): Promise<void> {
-    this.generations.push(...((await this.persistence?.loadCompactionGenerations()) ?? []).map(clone));
+    this.generations.push(...((await this.persistence?.loadCompactionGenerations()) ?? []).map(cloneJson));
     if (this.generations.length > 0) this.lastStatus = "generated";
   }
 
   snapshot(): ContextCompactionSnapshot {
-    return clone({ generations: this.generations, ...(this.lastStatus ? { lastStatus: this.lastStatus } : {}) });
+    return cloneJson({ generations: this.generations, ...(this.lastStatus ? { lastStatus: this.lastStatus } : {}) });
   }
 
   async maybeCompact(input: CompactionInput): Promise<{
@@ -70,9 +71,9 @@ export class ContextCompactionService {
         status: "ready",
       };
       this.generations.push(generation);
-      await this.persistence?.saveCompactionGeneration(clone(generation));
+      await this.persistence?.saveCompactionGeneration(cloneJson(generation));
       this.lastStatus = "generated";
-      return { status: "generated", generation: clone(generation), history: this.projectHistory(input.sessionId, input.history, input.providerId, input.modelId) };
+      return { status: "generated", generation: cloneJson(generation), history: this.projectHistory(input.sessionId, input.history, input.providerId, input.modelId) };
     } catch {
       this.lastStatus = "fallback";
       return { status: "fallback", history: projected };
@@ -84,7 +85,7 @@ export class ContextCompactionService {
       && item.status === "ready"
       && (!providerId || item.providerId === providerId)
       && (!modelId || item.modelId === modelId));
-    if (!generation || generation.sourceHistoryIds.length === 0) return clone(history);
+    if (!generation || generation.sourceHistoryIds.length === 0) return cloneJson(history);
     const sourceIds = new Set(generation.sourceHistoryIds);
     const tail = history.filter((entry) => !sourceIds.has(entry.id));
     const summaryEntry: ProviderHistoryEntry = {
@@ -92,7 +93,7 @@ export class ContextCompactionService {
       role: "assistant",
       items: [{ type: "text", text: `不可变上下文摘要（原始历史仍保留）：\n${generation.text}` }],
     };
-    return [summaryEntry, ...tail].map(clone);
+    return [summaryEntry, ...tail].map(cloneJson);
   }
 
   private nextGeneration(sessionId: string): number {
@@ -132,8 +133,4 @@ function defaultSummary(history: ProviderHistoryEntry[]): string {
 function lastUserIndex(history: ProviderHistoryEntry[]): number {
   for (let index = history.length - 1; index >= 0; index -= 1) if (history[index].role === "user") return index;
   return -1;
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
 }

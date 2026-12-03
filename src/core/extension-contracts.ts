@@ -67,6 +67,19 @@ export interface ManagedExtensionManifestV1 {
   mcpEndpoint?: string;
 }
 
+export interface ExtensionStageInput {
+  source: ExtensionSourceKind;
+  location: string;
+  versionOverride?: string;
+}
+
+export interface ExtensionPackageFiles {
+  stage(input: ExtensionStageInput): Promise<StagedExtensionPackage>;
+  skillPath(version: ExtensionVersionState): string;
+  readSkill(version: ExtensionVersionState): Promise<string>;
+  removeStaged(packagePath: string): Promise<void>;
+}
+
 export interface StagedExtensionPackage {
   stagingId: string;
   source: ExtensionSourceKind;

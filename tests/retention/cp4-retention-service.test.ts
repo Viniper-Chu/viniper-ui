@@ -8,6 +8,7 @@ test("CP4 retention removes only registered regenerable artifacts and never form
     { id: "old-regenerable", sessionId: "s", runId: "r", kind: "review", relativePath: "artifacts/r/old", state: "complete", sizeBytes: 1, createdAt: 1, regenerable: true, retention: "7d" },
     { id: "old-formal", sessionId: "s", runId: "r", kind: "session-output", relativePath: "artifacts/r/formal", state: "complete", sizeBytes: 1, createdAt: 1, regenerable: false, retention: "never" },
   ];
+  records.push({ ...records[0], id: "legacy-malformed", regenerable: JSON.parse('"false"') });
   const removed: string[] = [];
   const service = new ArtifactRetentionService({
     list: async () => structuredClone(records),
@@ -17,4 +18,5 @@ test("CP4 retention removes only registered regenerable artifacts and never form
   const result = await service.cleanup();
   assert.deepEqual(result.removed, ["old-regenerable"]);
   assert.deepEqual(removed, ["old-regenerable"]);
+  assert.deepEqual(result.skipped, ["old-formal", "legacy-malformed"]);
 });

@@ -1,3 +1,4 @@
+import { cloneJson } from "../../core/json-snapshot";
 import { AppSnapshot, AgentIntent, PermissionMode, RunSnapshot, SessionSnapshot, RuntimeEvent } from "../../core/contracts";
 import { AgentEngineId, DEFAULT_AGENT_ENGINE } from "../../core/agent-engine-contracts";
 import { ArtifactReadInput, ArtifactReadResult } from "../../core/artifact-contracts";
@@ -29,7 +30,7 @@ import { ArtifactRetentionService } from "../../features/artifact-retention/arti
 import { ManagedArtifactService } from "../../features/tool-output/managed-artifact-service";
 import { NotificationService } from "../../features/notifications/notification-service";
 import { ExtensionManager } from "../../features/extensions/extension-manager";
-import { ExtensionStageInput } from "../../features/extensions/extension-package-manager";
+import { ExtensionStageInput } from "../../core/extension-contracts";
 import { ExtensionSnapshot, StagedExtensionPackage } from "../../core/extension-contracts";
 import { LocalModelService } from "../../features/local-models/local-model-service";
 import { DataTransferService } from "../../features/data-transfer/data-transfer-service";
@@ -121,45 +122,62 @@ export class DesktopApplication {
       this.services.updates?.setChannel(this.services.settings.snapshot().updateChannel);
     }
     await this.services.skills.initialize();
-    await this.services.runtime.initialize();
+    const resume = await this.services.runtime.restoreSessions();
     await this.services.coordination.initialize();
     await this.services.subagentService?.initialize();
     await this.services.workflowService?.initialize();
     await this.services.plugins.initialize();
     this.syncExtensionTools();
     await this.services.scheduler.initialize();
-    for (const record of this.services.scheduler.snapshot().history) this.seenScheduleHistory.add(record.id);
+    for (const record of this.services.scheduler.snapshot().history) {
+      if (record.status !== "unknown") this.seenScheduleHistory.add(record.id);
+    }
     for (const envelope of this.services.coordination.snapshot().envelopes) this.seenCoordinationEnvelopes.add(envelope.id);
     this.unsubscribers.push(
-      this.services.runtime.subscribeEvents((event) => { void this.observeRuntimeEvent(event); }),
+      this.services.runtime.subscribeEvents(event => this.observeRuntimeEvent(event)),
       this.services.runtime.subscribeChanges(() => { this.services.updates?.setActiveRunCount(this.services.runtime.unfinishedRunCount()); this.requestPublish(); }),
       this.services.coordination.subscribe((snapshot) => { void this.observeCoordination(snapshot).then(() => this.requestPublish()); }),
-      this.services.telemetry.subscribe(() => this.requestPublish()),
+      this.services.telemetry.onChange(() => this.requestPublish()),
       this.services.scheduler.subscribe((snapshot) => { void this.observeSchedules(snapshot).then(() => this.requestPublish()); }),
       this.services.skills.subscribe(() => this.requestPublish()),
       this.services.secrets.subscribe(() => this.requestPublish()),
       this.services.providerSettings.subscribe(() => this.requestPublish()),
     );
     this.publishNow();
+    await resume();
   }
 
   dispose(): Promise<void> {
-    if (this.disposePromise) return this.disposePromise;
+    this.disposePromise ??= Promise.resolve().then(() => this.closeServices());
+    return this.disposePromise;
+  }
+
+  private async closeServices(): Promise<void> {
+    const errors: unknown[] = [];
+    const finish = async (operation: () => unknown) => {
+      try { await operation(); } catch (error) { errors.push(error); }
+    };
     for (const unsubscribe of this.unsubscribers.splice(0)) unsubscribe();
     if (this.publishTimer) clearTimeout(this.publishTimer);
     this.listeners.clear();
-    this.services.coordination.dispose();
-    this.services.scheduler.dispose();
-    const terminalDispose = this.services.terminal.dispose();
-    this.services.workflowService?.dispose();
-    this.services.subagentService?.dispose();
-    const runtimeFlush = this.services.runtime.flushPersistence();
-    const diagnosticsFlush = this.services.diagnostics?.flush() ?? Promise.resolve();
-    this.disposePromise = Promise.all([terminalDispose, runtimeFlush, diagnosticsFlush])
-      .then(() => this.services.extensionManager?.dispose())
-      .then(() => this.services.storage?.close() ?? Promise.resolve())
-      .then(() => undefined);
-    return this.disposePromise;
+
+    await Promise.all([
+      finish(() => this.services.coordination.dispose()),
+      finish(() => this.services.scheduler.dispose()),
+      finish(() => this.services.terminal.dispose()),
+      finish(() => this.services.workflowService?.dispose()),
+      finish(() => this.services.subagentService?.dispose()),
+    ]);
+    await finish(() => this.services.runtime.flushPersistence());
+    await finish(async () => {
+      if (!await this.services.telemetry.flush()) throw new Error("仍有运行用量等待写入存储。");
+    });
+    await finish(() => this.services.extensionManager?.dispose());
+    await Promise.all([finish(() => this.services.memory.flush()), finish(() => this.services.diagnostics?.flush())]);
+    await finish(() => this.services.storage?.close());
+
+    if (errors.length === 1) throw errors[0];
+    if (errors.length) throw new AggregateError(errors, "关闭 Viniper 服务时发生多个错误。");
   }
 
   subscribe(listener: ApplicationListener): () => void {
@@ -170,7 +188,7 @@ export class DesktopApplication {
 
   snapshot(): AppSnapshot {
     const managedExtensions = this.services.extensionManager?.snapshot();
-    return clone({
+    return cloneJson({
       ...this.services.runtime.snapshot(),
       agentEngines: this.services.agentEngines.snapshot(),
       coordination: this.services.coordination.snapshot(),
@@ -326,7 +344,7 @@ export class DesktopApplication {
   async searchProjectIndex(sessionId: string, query: string): Promise<unknown> {
     const session = this.services.runtime.getSession(sessionId);
     if (!session?.projectAccess?.enabled) return { results: [], source: "live-fallback", truncated: false };
-    return this.services.projectIndex.search(session.workingDirectory, query);
+    return this.services.projectIndex.search(session.workingDirectory, query, "selected-project");
   }
   async setProjectIndexSemantic(enabled: boolean): Promise<unknown> {
     const snapshot = await this.services.projectIndex.setSemanticEnabled(enabled);
@@ -513,8 +531,12 @@ export class DesktopApplication {
     return this.services.providerSettings.setEndpoint(profileId, endpoint);
   }
 
-  setProviderManualModel(profileId: string, model: string): Promise<boolean> {
-    return this.services.providerSettings.setManualModel(profileId, model);
+  setProviderManualModel(profileId: string, model: string, route?: Parameters<ProviderSettingsService["setManualModel"]>[2]): Promise<boolean> {
+    return this.services.providerSettings.setManualModel(profileId, model, route);
+  }
+
+  prepareHostRoute(...input: Parameters<ProviderSettingsService["prepareHostRoute"]>) {
+    return this.services.providerSettings.prepareHostRoute(...input);
   }
 
   setCustomProviderOptions(input: {
@@ -613,7 +635,7 @@ export class DesktopApplication {
     for (const listener of this.listeners) listener(snapshot);
   }
 
-  private async observeRuntimeEvent(event: RuntimeEvent): Promise<void> {
+  private observeRuntimeEvent(event: RuntimeEvent): void | Promise<unknown> {
     // The canonical log already persists every delta. Diagnostics need semantic
     // actions and outcomes, not another full copy of the token stream.
     if (["message.delta", "thinking.delta", "provider.activity", "turn.usage.updated"].includes(event.type)) return;
@@ -625,14 +647,14 @@ export class DesktopApplication {
     });
     if (["run.completed", "run.failed", "run.cancelled"].includes(event.type) && typeof payload.runId === "string") this.services.diagnostics?.endRun(payload.runId);
     if (event.type === "run.completed" || event.type === "run.failed") {
-      await this.services.notifications.notify({
+      return this.services.notifications.notify({
         kind: event.type === "run.completed" ? "completion" : "failure",
         title: event.type === "run.completed" ? "Agent 运行完成" : "Agent 运行失败",
         body: typeof payload.detail === "string" ? payload.detail : undefined,
         sessionId: event.sessionId, runId: typeof payload.runId === "string" ? payload.runId : undefined,
       });
     } else if (event.type === "interaction.requested" && payload.status === "waiting") {
-      await this.services.notifications.notify({
+      return this.services.notifications.notify({
         kind: "approval-waiting", title: "等待本次批准",
         body: typeof payload.detail === "string" ? payload.detail : undefined,
         sessionId: event.sessionId, runId: typeof payload.runId === "string" ? payload.runId : undefined,
@@ -642,7 +664,7 @@ export class DesktopApplication {
 
   private async observeSchedules(snapshot: ReturnType<SchedulerService["snapshot"]>): Promise<void> {
     for (const record of snapshot.history) {
-      if (this.seenScheduleHistory.has(record.id)) continue;
+      if (record.status === "unknown" || this.seenScheduleHistory.has(record.id)) continue;
       this.seenScheduleHistory.add(record.id);
       await this.services.notifications.notify({
         kind: "automated-result",
@@ -666,8 +688,4 @@ export class DesktopApplication {
       });
     }
   }
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
 }

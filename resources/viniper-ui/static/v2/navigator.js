@@ -1,5 +1,6 @@
 import { preferenceFields } from "./preferences.js";
-import { api, query as params, escape, state } from "./api.js";
+import { catalogReader } from "./catalog.js";
+import { escape, state } from "./api.js";
 import { icon } from "./icons.js";
 
 export function setupNavigator(actions) {
@@ -8,31 +9,22 @@ export function setupNavigator(actions) {
   const list = document.querySelector("#navigator-list");
   let items = [], visible = [], selected = 0;
 
-  let directoryVersion = 0, directoryOpened = false, directoryRequested = false;
+  const directories = {skills:["技能","book"], plugins:["插件","plugin"], goals:["目标","target"], schedules:["定时任务","clock"]};
+  let directoryOpened = false, directoryRequested = false;
   let catalog = [], indexGroup = "";
   const groups = dialog.querySelector("#index-filter");
+  const reader = catalogReader(Object.keys(directories), (kind, records, sessionId) => {
+    if (!records || !dialog.open || sessionId !== (state.session?.session_id || "")) return;
+    const [group, glyph] = directories[kind];
+    catalog.push(...records.map(record => ({group, glyph, label:record.display_name || record.title || record.name,
+      hint:[record.command, ...(record.tools || [])].filter(Boolean).join(" "),
+      run:() => actions.openRecord(kind,record.id || record.filename)})));
+    render(true);
+  });
   async function loadCatalog() {
     if (!directoryOpened || directoryRequested || !input.value.trim()) return;
     directoryRequested = true;
-    const version = directoryVersion, sid = state.session?.session_id || "";
-    const scope = params({mode:"viniper", session_id:sid});
-    const sources = [
-      ["skills","技能","book", "/api/skills?" + scope],
-      ["plugins","插件","plugin", "/api/plugins?" + scope],
-      ["goals","目标","target", "/api/goals?mode=viniper"],
-      ["schedules","定时任务","clock", "/api/schedules"],
-    ];
-    await Promise.all(sources.map(async ([kind, group, glyph, endpoint]) => {
-      try {
-        const response = await api(endpoint, {signal:AbortSignal.timeout(15000)});
-        if (version !== directoryVersion || !dialog.open || sid !== (state.session?.session_id || "")) return;
-        const records = response[kind] || [];
-        catalog.push(...records.map(record => ({group, glyph, label:record.display_name || record.title || record.name,
-          hint:[record.command, ...(record.tools || [])].filter(Boolean).join(" "),
-          run:() => actions.openRecord(kind,record.id)})));
-        render(true);
-      } catch { /* The other directories and local navigation stay available. */ }
-    }));
+    await reader.read({sessionId: state.session?.session_id || ""});
   }
 
   function workItems() {
@@ -146,7 +138,7 @@ export function setupNavigator(actions) {
     dialog.querySelector("h2").textContent = index ? "会话目录" : "快速查找";
     dialog.querySelector("[data-nav-close]").setAttribute("aria-label",index ? "关闭会话目录" : "关闭快速查找");
     input.placeholder = index ? "查找本次提问或交付文件" : "查找会话、技能或任务";
-    directoryVersion++; directoryOpened = !index; directoryRequested = false; catalog = [];
+    reader.invalidate(); directoryOpened = !index; directoryRequested = false; catalog = [];
     items = index ? turnItems() : workItems();
     input.value = "";
     render(); dialog.showModal(); input.focus();

@@ -1,5 +1,5 @@
-import { mkdir, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { errorMessage } from "../../core/runtime-error-contracts";
+import { isLoopbackEndpoint } from "../../core/loopback";
 import { DiagnosticEntry, DiagnosticPreview, DiagnosticsSnapshot } from "../../core/cp7-contracts";
 
 export interface DiagnosticsPersistence {
@@ -20,6 +20,27 @@ export interface DiagnosticsServiceOptions {
 
 const RECENT_ENTRIES = 100;
 
+// Read historical rows through the same public field contract as new events.
+function diagnosticEntry(
+  input: Partial<Record<keyof DiagnosticEntry, unknown>>,
+  fallbackTimestamp = 0,
+  detailed = input.detailed === true,
+): DiagnosticEntry {
+  const level = input.level === "debug" || input.level === "warn" || input.level === "error" ? input.level : "info";
+  return {
+    timestamp: typeof input.timestamp === "number" ? input.timestamp : fallbackTimestamp,
+    ...(typeof input.runId === "string" ? { runId: input.runId } : {}),
+    level,
+    code: typeof input.code === "string" ? input.code : "runtime.event",
+    ...(typeof input.status === "string" ? { status: input.status } : {}),
+    ...(typeof input.attempt === "number" ? { attempt: input.attempt } : {}),
+    ...(typeof input.durationMs === "number" ? { durationMs: input.durationMs } : {}),
+    ...(typeof input.count === "number" ? { count: input.count } : {}),
+    ...(typeof input.artifactRef === "string" ? { artifactRef: input.artifactRef } : {}),
+    ...(detailed ? { detailed: true } : {}),
+  };
+}
+
 export class DiagnosticsService {
   private entries: DiagnosticEntry[] = [];
   private detailedRunId?: string;
@@ -36,7 +57,7 @@ export class DiagnosticsService {
     const store = this.options.persistence;
     if (store) {
       this.totalEntries = store.count();
-      this.entries = store.read(RECENT_ENTRIES);
+      this.entries = store.read(RECENT_ENTRIES).map(entry => diagnosticEntry(entry));
     }
   }
 
@@ -49,7 +70,7 @@ export class DiagnosticsService {
       this.pending.length = 0;
       this.persistenceError = undefined;
     } catch (error) {
-      this.persistenceError = error instanceof Error ? error.message : String(error);
+      this.persistenceError = errorMessage(error);
     }
   }
 
@@ -61,7 +82,8 @@ export class DiagnosticsService {
     }
     const pending = runId === undefined ? this.pending : this.pending.filter(entry => entry.runId === runId);
     const retained = limit === undefined ? pending : pending.slice(Math.max(0, pending.length - limit));
-    return store.read(limit === undefined ? undefined : limit - retained.length, runId).concat(retained.map(entry => ({...entry})));
+    const stored = store.read(limit === undefined ? undefined : limit - retained.length, runId);
+    return stored.map(entry => diagnosticEntry(entry)).concat(retained.map(entry => ({...entry})));
   }
 
   setConsent(enabled: boolean): void { this.consent = enabled; }
@@ -77,19 +99,7 @@ export class DiagnosticsService {
   }
 
   record(input: Record<string, unknown>): void {
-    const level = input.level === "debug" || input.level === "warn" || input.level === "error" ? input.level : "info";
-    const entry: DiagnosticEntry = {
-      timestamp: typeof input.timestamp === "number" ? input.timestamp : Date.now(),
-      ...(typeof input.runId === "string" ? { runId: input.runId } : {}),
-      level,
-      code: typeof input.code === "string" ? input.code : "runtime.event",
-      ...(typeof input.status === "string" ? { status: input.status } : {}),
-      ...(typeof input.attempt === "number" ? { attempt: input.attempt } : {}),
-      ...(typeof input.durationMs === "number" ? { durationMs: input.durationMs } : {}),
-      ...(typeof input.count === "number" ? { count: input.count } : {}),
-      ...(typeof input.artifactRef === "string" ? { artifactRef: input.artifactRef } : {}),
-      ...(typeof input.runId === "string" && input.runId === this.detailedRunId ? { detailed: true } : {}),
-    };
+    const entry = diagnosticEntry(input, Date.now(), typeof input.runId === "string" && input.runId === this.detailedRunId);
     this.entries.push(entry);
     this.totalEntries++;
     if (this.options.persistence) {
@@ -109,16 +119,9 @@ export class DiagnosticsService {
     return { ...(runId ? { runId } : {}), fields, containsMessageBodies: false, containsCommandBodies: false, containsCredentialValues: false };
   }
 
-  async exportPreview(runId: string | undefined, targetPath: string): Promise<DiagnosticPreview> {
-    const preview = this.previewExport(runId);
-    await mkdir(dirname(targetPath), { recursive: true });
-    await writeFile(targetPath, JSON.stringify(preview, null, 2), "utf8");
-    return preview;
-  }
-
   queueUpload(runId?: string): { status: "queued" | "unavailable"; reason?: string } {
     if (!this.consent) return { status: "unavailable", reason: "诊断上传未获得主动同意。" };
-    if (!this.options.officialEndpoint || !isLoopback(this.options.officialEndpoint) || !this.options.uploadTransport) return { status: "unavailable", reason: "未配置本机诊断端点。" };
+    if (!this.options.officialEndpoint || !isLoopbackEndpoint(this.options.officialEndpoint) || !this.options.uploadTransport) return { status: "unavailable", reason: "未配置本机诊断端点。" };
     const id = runId ?? `diagnostics-${Date.now()}`;
     this.queuedUploads.push(id);
     void this.options.uploadTransport.enqueue(this.previewExport(runId)).catch(() => {
@@ -126,14 +129,5 @@ export class DiagnosticsService {
       this.failedUploads.push(id);
     });
     return { status: "queued" };
-  }
-}
-
-function isLoopback(endpoint: string): boolean {
-  try {
-    const url = new URL(endpoint);
-    return url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]";
-  } catch {
-    return false;
   }
 }

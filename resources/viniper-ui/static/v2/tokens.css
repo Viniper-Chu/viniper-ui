@@ -1,7 +1,7 @@
 /* Viniper workbench. Design review guided by unslop, Damir Sokolovsky
    (https://github.com/heydamir/unslop, CC BY 4.0). Original implementation.
    Interface density and user-selected reading size are independent. */
-:root {
+:root, [data-theme="light"] {
   color-scheme: light;
   /* Palette: cream-stone monograph paper, warm graphite ink, mineral pine accent */
   --bg: #FFFFFF;
@@ -32,6 +32,9 @@
   --inset-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.72);
   --graph-level: #A86440;
 
+}
+
+:root {
   /* Typography */
   --font: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
   --display-font: var(--font);
@@ -79,7 +82,7 @@
   --normal: 200ms;
 }
 
-:root[data-theme="dark"] {
+[data-theme="dark"] {
   color-scheme: dark;
   --graph-level: #DDA077;
   --bg: #171817;

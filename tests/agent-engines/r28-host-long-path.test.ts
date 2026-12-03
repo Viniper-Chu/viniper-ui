@@ -8,9 +8,10 @@ import concurrent.futures, json, os, sys, tempfile, threading, uuid
 from pathlib import Path
 
 root = Path(sys.argv[1])
-task = root / 'codex' / '工作输出' / 'viniper-agent-usability-r28-20260905'
+task = root / 'codex' / '运行残留'
 task.mkdir(parents=True, exist_ok=True)
-data_root = Path(tempfile.mkdtemp(prefix='host-long-', dir=task))
+temp = tempfile.TemporaryDirectory(prefix='host-long-', dir=task)
+data_root = Path(temp.name)
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(root / 'resources' / 'viniper-ui'))
 import agent_host_bridge as bridge

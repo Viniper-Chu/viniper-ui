@@ -1,3 +1,4 @@
+import type { LocalDeploymentContext } from "../../../local-models/local-request-budget";
 import {
   ProviderContentItem,
   ProviderCapabilityName,
@@ -17,6 +18,7 @@ export interface ProtocolProviderOptions {
   fetchImpl?: typeof fetch;
   allowExternalNetwork?: boolean;
   now?: () => number;
+  localDeployment?: LocalDeploymentContext;
 }
 
 export function descriptorFor(options: ProtocolProviderOptions): ProviderDescriptor {
@@ -64,15 +66,6 @@ export function toolDefinitions(tools: ProviderToolDefinition[]): Array<Record<s
     description: tool.description,
     parameters: tool.inputSchema,
   }));
-}
-
-export function parseArguments(argumentsText: string): Record<string, unknown> {
-  try {
-    const parsed = JSON.parse(argumentsText || "{}") as unknown;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
-  } catch {
-    return {};
-  }
 }
 
 export function textFromItems(items: ProviderContentItem[]): string {

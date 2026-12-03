@@ -62,6 +62,57 @@ test("cancellation reaches the Provider while the interrupt audit commit is bloc
   }
 });
 
+test("a failed runtime observer cannot overturn or hide a committed tool result", async () => {
+  const warnings: string[] = [];
+  const fixture = await createRuntimeFixture({reportObserverFailure: channel => { warnings.push(channel); }});
+  try {
+    const runtime = fixture.runtime;
+    const session = activeSession(runtime);
+    const seen: string[] = [];
+    runtime.subscribeEvents(event => {
+      if (event.type === "tool.completed") throw new Error("fixture observer refused this update");
+    });
+    runtime.subscribeEvents(async event => {
+      if (event.type === "tool.completed") throw new Error("private test data");
+    });
+    runtime.subscribeEvents(event => { seen.push(event.id); });
+    runtime.subscribeChanges(() => { throw new Error("change subscriber"); });
+    runtime.subscribe(() => { throw new Error("snapshot subscriber"); });
+    await runtime.send({sessionId: session.id, text: "演示只读工具", attachments: [],
+      selectedModel: session.selectedModel, permissionMode: session.permissionMode});
+    await runtime.flushPersistence();
+    const events = (await fixture.store.load())!.events.filter(e => e.sessionId === session.id && e.turnId);
+    assert.equal(runtime.listRuns(session.id).at(-1)?.status, "completed");
+    assert.equal(events.filter(e => e.type === "tool.completed").length, 1);
+    assert.ok(events.every(e => seen.includes(e.id)), "a later subscriber missed committed events");
+    assert.ok(!events.some(e => e.type === "runtime.error" || e.type === "tool.failed"));
+    assert.deepEqual(warnings.sort(), ["change", "event", "event", "snapshot"]);
+  } finally { await fixture.dispose(); }
+});
+
+test("a large legacy journal restores without replaying events already represented in its snapshot", async t => {
+  const fixture = await createRuntimeFixture();
+  try {
+    const saved = (await fixture.store.load())!;
+    const session = saved.application.sessions[0];
+    session.title = "已保存的名称";
+    delete session.replayCursor;
+    const count = 150_000;
+    saved.events = Array.from({length: count}, (_, index) => ({
+      id: String(index), sequence: count - index, sessionId: session.id, timestamp: index,
+      type: "session.updated", payload: {title: "历史修改"},
+    }));
+    t.mock.method(fixture.store, "load", async () => saved);
+    const resume = await fixture.runtime.restoreSessions();
+    await resume();
+    const restored = fixture.runtime.getSession(session.id)!;
+    assert.equal(restored.title, "已保存的名称");
+    assert.equal(restored.replayCursor, count);
+    assert.equal(restored.events.length, count);
+    assert.equal(restored.events[0].sequence, 1);
+  } finally { await fixture.dispose(); }
+});
+
 test("two Agent sessions isolate messages, events and queue state", async () => {
   const fixture = await createRuntimeFixture();
   try {
@@ -254,6 +305,41 @@ test("an automatic memory persistence failure preserves completion and releases 
     const persisted = await fixture.store.load();
     assert.equal(persisted!.application.sessions.every((item) => item.status === "idle"), true);
   } finally {
+    await fixture.dispose();
+  }
+});
+
+test("a persistence barrier follows an admitted queued run through execution or cancellation", async () => {
+  const fixture = await createRuntimeFixture({maxConcurrentRuns: 1});
+  const {runtime} = fixture;
+  try {
+    const blocker = activeSession(runtime);
+    await runtime.setPermissionMode(blocker.id, "ask");
+    await runtime.send({sessionId:blocker.id, text:"等待授权", attachments:[], selectedModel:blocker.selectedModel, permissionMode:"ask"});
+    await waitFor(() => runtime.pendingToolApprovals().length === 1);
+    const queued = await runtime.createSession();
+    const send = async () => {
+      const result = await runtime.send({sessionId:queued.id, text:"你是谁", attachments:[],
+        selectedModel:queued.selectedModel, permissionMode:queued.permissionMode, origin:{kind:"user"}});
+      assert.ok(result.queued && result.runId);
+      return result.runId;
+    };
+    const cancelId = await send(), executeId = await send();
+    let finished = false;
+    const executed = runtime.flushRunPersistence(executeId).then(() => { finished = true; });
+    const cancelled = runtime.flushRunPersistence(cancelId);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(finished, false, "the queued run has not yet acquired a provider slot");
+    assert.equal(await runtime.cancelRun(cancelId), true);
+    await cancelled;
+    assert.equal(finished, false);
+    await runtime.cancel(blocker.id);
+    await executed;
+    const rows = runtime.listRuns(queued.id);
+    assert.equal(rows.find(run => run.runId === cancelId)?.status, "cancelled");
+    assert.equal(rows.find(run => run.runId === executeId)?.status, "completed");
+  } finally {
+    for (const run of runtime.listRuns()) if (run.status === "running" || run.status === "queued") await runtime.cancelRun(run.runId);
     await fixture.dispose();
   }
 });

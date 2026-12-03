@@ -1,13 +1,8 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, extname, isAbsolute, resolve } from "node:path";
+import { errorMessage } from "../../core/runtime-error-contracts";
+import { extname, isAbsolute, resolve } from "node:path";
 import { ToolRequest } from "../../core/contracts";
 import { ToolExecutionContext, ToolExecutor, ToolResult } from "../tools/tool-registry";
-import { FileOpener } from "./contracts";
-
-export interface GenericFileToolOptions {
-  recoveryRoot?: string;
-}
+import type { AgentFiles, FileOpener } from "./contracts";
 
 /**
  * File tools deliberately use the same ToolRegistry/Application Port as
@@ -15,15 +10,15 @@ export interface GenericFileToolOptions {
  * not bypass permission policy: every mutating operation is computer-scoped
  * and therefore remains approval-gated outside full access.
  */
-export function createFileTools(opener: FileOpener, options: GenericFileToolOptions = {}): ToolExecutor[] {
+export function createFileTools(opener: FileOpener, files: AgentFiles): ToolExecutor[] {
   return [
     new OpenFileTool(opener),
-    new GenericFileListTool(),
-    new GenericFileReadTool(),
-    new GenericFileWriteTool(),
-    new GenericFileEditTool(),
-    new GenericFileMoveTool(),
-    new GenericFileDeleteTool(options.recoveryRoot),
+    new GenericFileListTool(files),
+    new GenericFileReadTool(files),
+    new GenericFileWriteTool(files),
+    new GenericFileEditTool(files),
+    new GenericFileMoveTool(files),
+    new GenericFileDeleteTool(files),
   ];
 }
 
@@ -59,6 +54,19 @@ class OpenFileTool implements ToolExecutor {
 abstract class GenericFileToolBase {
   readonly authorizationScope = "computer" as const;
 
+  abstract readonly readOnly: boolean;
+  constructor(protected readonly files: AgentFiles) {}
+
+  resourceClaims(request: ToolRequest) {
+    return this.claims([request.input?.path]);
+  }
+
+  protected claims(paths: unknown[]) {
+    return paths.flatMap(path => typeof path === "string" && isAbsolute(path.trim())
+      ? [{ key: resolve(path.trim()), access: this.readOnly ? "read" as const : "write" as const }]
+      : []);
+  }
+
   protected path(input: unknown, field = "path"): string {
     const value = input && typeof input === "object" ? (input as Record<string, unknown>)[field] : undefined;
     if (typeof value !== "string" || !value.trim() || !isAbsolute(value.trim())) {
@@ -89,31 +97,19 @@ class GenericFileReadTool extends GenericFileToolBase implements ToolExecutor {
     additionalProperties: false,
   };
 
-  async execute(request: ToolRequest, _context: ToolExecutionContext): Promise<ToolResult> {
+  async execute(request: ToolRequest, context: ToolExecutionContext): Promise<ToolResult> {
     try {
       const path = this.path(request.input);
       const input = request.input as Record<string, unknown>;
-      const buffer = await readFile(path);
-      if (/^\.(pdf|docx?|xlsx?|pptx?|png|jpe?g|gif|webp|zip)$/iu.test(extname(path)) || buffer.includes(0)) {
-        return this.result(request, { ok: false, path, error: "TEXT_FILE_REQUIRED" }, "此文件不是纯文本，请使用对应文档、图片工具或本机解析程序。", true);
-      }
-      const source = buffer.toString("utf8");
-      const lineStarts = [0, ...Array.from(source.matchAll(/\n/gu), (match) => match.index! + 1)];
-      const totalLines = source.length ? lineStarts.length - (source.endsWith("\n") ? 1 : 0) : 0;
-      const requestedLine = integer(input.startLine, 1, 1);
-      const offset = input.offset === undefined ? lineStarts[requestedLine - 1] ?? source.length : Math.min(source.length, integer(input.offset, 0, 0));
-      const startLine = lineStarts.filter((start) => start <= offset).length;
-      const end = input.lineCount === undefined ? source.length : lineStarts[startLine - 1 + integer(input.lineCount, 1, 1)] ?? source.length;
-      const maxChars = Math.min(200_000, integer(input.maxChars, 40_000, 1));
-      let nextOffset = Math.min(end, offset + maxChars);
-      // Keep a UTF-16 surrogate pair together at the chunk boundary.
-      if (nextOffset < end && /[\uD800-\uDBFF]/u.test(source[nextOffset - 1] ?? "")) nextOffset += 1;
-      const content = source.slice(offset, nextOffset);
-      const truncated = nextOffset < source.length;
-      return this.result(request, {
-        ok: true, path, content, startLine, totalLines, offset, truncated,
-        ...(truncated ? { nextOffset } : {}),
-      }, `已读取 ${path}（从第 ${startLine} 行，${content.length} 字符${truncated ? "，后续可续读" : ""}）。`);
+      const window = await this.files.readText(path, {
+        startLine: integer(input.startLine, 1, 1),
+        lineCount: input.lineCount === undefined ? undefined : integer(input.lineCount, 1, 1),
+        offset: input.offset === undefined ? undefined : integer(input.offset, 0, 0),
+        maxChars: Math.min(200_000, integer(input.maxChars, 40_000, 1)),
+      }, context.signal);
+      if (!window) return this.result(request, { ok: false, path, error: "TEXT_FILE_REQUIRED" }, "此文件不是纯文本，请使用对应文档、图片工具或本机解析程序。", true);
+      return this.result(request, { ok: true, path, ...window },
+        `已读取 ${path}（从第 ${window.startLine} 行，${window.content.length} 字符${window.truncated ? "，后续可续读" : ""}）。`);
     } catch (error) {
       return this.result(request, { ok: false, error: errorMessage(error) }, errorMessage(error), true);
     }
@@ -141,12 +137,8 @@ class GenericFileListTool extends GenericFileToolBase implements ToolExecutor {
       const path = this.path(input);
       const includeHidden = input.includeHidden === true;
       const maxEntries = Math.max(1, Math.min(2_000, Number(input.maxEntries ?? 500)));
-      const entries = (await readdir(path, { withFileTypes: true }))
-        .filter((entry) => includeHidden || !entry.name.startsWith("."))
-        .sort((left, right) => left.name.localeCompare(right.name, "en"))
-        .slice(0, maxEntries)
-        .map((entry) => ({ name: entry.name, type: entry.isDirectory() ? "directory" : entry.isFile() ? "file" : "other" }));
-      return this.result(request, { ok: true, path, entries, truncated: entries.length >= maxEntries }, `已列出 ${path}（${entries.length} 项）。`);
+      const listing = await this.files.list(path, includeHidden, maxEntries);
+      return this.result(request, { ok: true, path, ...listing }, `已列出 ${path}（${listing.entries.length} 项）。`);
     } catch (error) {
       return this.result(request, { ok: false, error: errorMessage(error) }, errorMessage(error), true);
     }
@@ -171,11 +163,9 @@ class GenericFileWriteTool extends GenericFileToolBase implements ToolExecutor {
       if (needsStructuredTool(path)) return this.result(request, { ok: false, path, error: "STRUCTURED_FILE_REQUIRED" }, "此文件需要文档、图片或数据库工具，不能用纯文本覆盖。", true);
       const content = typeof input.content === "string" ? input.content : "";
       const mode = input.mode === "replace" ? "replace" : "create";
-      if (mode === "create") {
-        try { await stat(path); return this.result(request, { ok: false, path, error: "PATH_ALREADY_EXISTS" }, "目标文件已存在。", true); } catch { /* create path */ }
+      if (!(await this.files.writeText(path, content, mode))) {
+        return this.result(request, { ok: false, path, error: "PATH_ALREADY_EXISTS" }, "目标文件已存在。", true);
       }
-      await mkdir(dirname(path), { recursive: true });
-      await writeFile(path, content, { encoding: "utf8" });
       return this.result(request, { ok: true, path, bytes: Buffer.byteLength(content, "utf8"), mode }, `已写入 ${path}。`);
     } catch (error) {
       return this.result(request, { ok: false, error: errorMessage(error) }, errorMessage(error), true);
@@ -201,11 +191,9 @@ class GenericFileEditTool extends GenericFileToolBase implements ToolExecutor {
       if (needsStructuredTool(path)) return this.result(request, { ok: false, path, error: "STRUCTURED_FILE_REQUIRED" }, "此文件需要专用工具，不能按纯文本替换。", true);
       const oldText = String(input.oldText ?? "");
       const newText = String(input.newText ?? "");
-      const source = await readFile(path, "utf8");
-      const matches = oldText ? source.split(oldText).length - 1 : 0;
       const expected = Number.isInteger(input.expectedMatches) ? Number(input.expectedMatches) : 1;
-      if (!oldText || matches !== expected) return this.result(request, { ok: false, path, matches, error: "EDIT_CONFLICT" }, "编辑匹配数不符，未写入。", true);
-      await writeFile(path, source.split(oldText).join(newText), "utf8");
+      const { changed, matches } = await this.files.editText(path, oldText, newText, expected);
+      if (!changed) return this.result(request, { ok: false, path, matches, error: "EDIT_CONFLICT" }, "编辑匹配数不符，未写入。", true);
       return this.result(request, { ok: true, path, matches }, `已编辑 ${path}。`);
     } catch (error) {
       return this.result(request, { ok: false, error: errorMessage(error) }, errorMessage(error), true);
@@ -224,13 +212,16 @@ class GenericFileMoveTool extends GenericFileToolBase implements ToolExecutor {
     additionalProperties: false,
   };
 
+  resourceClaims(request: ToolRequest) {
+    return this.claims([request.input?.sourcePath, request.input?.targetPath]);
+  }
+
   async execute(request: ToolRequest, _context: ToolExecutionContext): Promise<ToolResult> {
     try {
       const input = request.input as Record<string, unknown>;
       const sourcePath = this.path(input, "sourcePath");
       const targetPath = this.path(input, "targetPath");
-      await mkdir(dirname(targetPath), { recursive: true });
-      await rename(sourcePath, targetPath);
+      await this.files.move(sourcePath, targetPath);
       return this.result(request, { ok: true, sourcePath, targetPath }, `已移动文件到 ${targetPath}。`);
     } catch (error) {
       return this.result(request, { ok: false, error: errorMessage(error) }, errorMessage(error), true);
@@ -249,26 +240,18 @@ class GenericFileDeleteTool extends GenericFileToolBase implements ToolExecutor 
     additionalProperties: false,
   };
 
-  constructor(private readonly recoveryRoot?: string) { super(); }
-
   async execute(request: ToolRequest, _context: ToolExecutionContext): Promise<ToolResult> {
     try {
       const path = this.path(request.input);
-      if (!this.recoveryRoot) return this.result(request, { ok: false, path, error: "RECOVERY_UNAVAILABLE" }, "当前会话没有可恢复删除目录。", true);
-      const receiptId = `file-recovery-${randomUUID()}`;
-      const target = resolve(this.recoveryRoot, receiptId, path.split(/[\\/]/u).pop() || "file");
-      await mkdir(dirname(target), { recursive: true });
-      await rename(path, target);
-      return this.result(request, { ok: true, path, receiptId, recoveryPath: target }, `已可恢复删除 ${path}。`);
+      const receipt = await this.files.recoverableDelete(path);
+      if (!receipt) return this.result(request, { ok: false, path, error: "RECOVERY_UNAVAILABLE" }, "当前会话没有可恢复删除目录。", true);
+      return this.result(request, { ok: true, path, ...receipt }, `已可恢复删除 ${path}。`);
     } catch (error) {
       return this.result(request, { ok: false, error: errorMessage(error) }, errorMessage(error), true);
     }
   }
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function integer(value: unknown, fallback: number, minimum: number): number {
   return Number.isInteger(value) && Number(value) >= minimum ? Number(value) : fallback;

@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { homedir } from "node:os";
+import { localProfilePath } from "../runtime-host/local-deployment";
 import { terminatePosixProcessGroup } from "./process-shell";
 import type { DocumentWorkflowHost } from "../../features/files/document-workflow-tools";
 
@@ -52,8 +52,7 @@ export class LocalDocumentWorkflowHost implements DocumentWorkflowHost {
 
 export function discoverDocumentWorkflowHost(): LocalDocumentWorkflowHost | undefined {
   if (process.platform === "win32") return undefined;
-  const profile = process.env.VINIPER_LOCAL_AGENT_PROFILE ?? join(homedir(), "本地模型", "开发维护", "server-profile.json");
-  const root = dirname(profile), scripts: { handout?: string; pdf?: string } = {};
+  const root = dirname(localProfilePath()), scripts: { handout?: string; pdf?: string } = {};
   const handout = process.env.VINIPER_MATH_HANDOUT_HELPER ?? join(root, "scripts", "math_handout.py");
   const pdf = process.env.VINIPER_PDF_INSPECT_HELPER ?? join(root, "scripts", "pdf_local_inspect.py");
   if (existsSync(pdf)) scripts.pdf = pdf;

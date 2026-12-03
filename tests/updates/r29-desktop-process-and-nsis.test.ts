@@ -69,9 +69,10 @@ from pathlib import Path
 root=Path(sys.argv[1]);sys.dont_write_bytecode=True
 sys.path.insert(0,str(root/'resources'/'viniper-ui'))
 from update_manager import installer_command_line
-task=root/'codex'/'工作输出'/'viniper-github-inapp-update-r29-20260905'/'runtime-test-tmp'
+task=root/'codex'/'运行残留'
 task.mkdir(parents=True,exist_ok=True)
-fixture=Path(tempfile.mkdtemp(prefix='nsis-argv-',dir=task))
+temp=tempfile.TemporaryDirectory(prefix='nsis-argv-',dir=task)
+fixture=Path(temp.name)
 install=fixture/'install & 中文 空格';app_dir=install/'resources'/'viniper-ui';app_dir.mkdir(parents=True)
 desktop=install/'Viniper workstation.exe';desktop.write_bytes(b'not-executable-fixture')
 setup=fixture/'Viniper-workstation-Setup.exe';setup.write_bytes(b'not-executable-fixture')

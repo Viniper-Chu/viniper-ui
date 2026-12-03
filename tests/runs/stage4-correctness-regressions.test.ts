@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile, readFile, readdir } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile, readFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -113,42 +113,16 @@ test("persistChain recovers after a transient persistence failure instead of bri
 });
 
 test("corrupted sessions.json is backed up and never overwritten with empty state on startup", async () => {
-  const root = await mkdtemp(join(tmpdir(), "viniper-stage4-sessions-"));
+  const residue = join(process.cwd(), "codex", "运行残留");
+  await mkdir(residue, {recursive:true});
+  const root = await mkdtemp(join(residue, "viniper-stage4-sessions-"));
   try {
     const sessionsPath = join(root, "sessions.json");
     const brokenPayload = '{"s1": {"name": "未写完的数学讨论';
     await writeFile(sessionsPath, brokenPayload, "utf8");
 
-    const harnessScript = `
-import ast, json, os, shutil, sys, time, uuid
-from pathlib import Path
-from typing import Any
-
-data_dir = Path(sys.argv[1])
-source = Path("resources/viniper-ui/server.py").read_text(encoding="utf-8")
-module = ast.parse(source)
-wanted = {"_parse_normalized_sessions", "load_sessions_from_disk", "save_sessions_to_disk", "_startup_cleanup"}
-selected = ast.Module(
-    body=[n for n in module.body if (isinstance(n, ast.Assign) and any(getattr(t, "id", "") in {"_sessions_corrupt_lock", "_sessions_corrupt_backed_up"} for t in n.targets))
-          or (isinstance(n, ast.FunctionDef) and n.name in wanted)],
-    type_ignores=[],
-)
-ns = {
-    "Any": Any, "Path": Path, "json": json, "os": os, "shutil": shutil, "sys": sys, "time": time, "uuid": uuid,
-    "DATA_DIR": data_dir, "SESSIONS_FILE": data_dir / "sessions.json", "MODE_VINIPER": "viniper",
-    "sessions": {}, "_session_locks": {}, "now_ts": lambda: 1000.0,
-    "normalize_session": lambda sid, s: {**s, "session_id": sid},
-    "is_leaked_goal_control_message": lambda _m: False,
-    "finalize_transcript_segments": lambda segs: segs or [],
-}
-exec(compile(selected, "server.py", "exec"), ns)
-ns["_startup_cleanup"]()
-if sys.argv[2] == "recover":
-    loaded = ns["load_sessions_from_disk"]()
-    assert "s1" in loaded and loaded["s1"]["name"] == "从备份恢复的会话", loaded
-    print("RECOVERED_OK")
-`;
-    const py = spawnSync("python3", ["-I", "-B", "-c", harnessScript, root, "corrupt"], { encoding: "utf8", timeout: 15000 });
+    const check = (mode: string) => spawnSync("python3", ["-I", "-B", "tests/fixtures/session-snapshot-check.py", root, mode], { encoding: "utf8", timeout: 15000 });
+    const py = check("corrupt");
     assert.equal(py.status, 0, py.stderr || py.stdout);
     const preserved = await readFile(sessionsPath, "utf8");
     assert.equal(preserved, brokenPayload, "corrupted original must not be wiped to {}");
@@ -158,10 +132,36 @@ if sys.argv[2] == "recover":
     // Also verify recovery from .json.bak when available
     const validBackup = JSON.stringify({ s1: { name: "从备份恢复的会话", mode: "viniper", messages: [] } });
     await writeFile(join(root, "sessions.json.bak"), validBackup, "utf8");
-    const pyRecover = spawnSync("python3", ["-I", "-B", "-c", harnessScript, root, "recover"], { encoding: "utf8", timeout: 15000 });
+    const pyRecover = check("recover");
     assert.equal(pyRecover.status, 0, pyRecover.stderr || pyRecover.stdout);
     assert.match(pyRecover.stdout, /RECOVERED_OK/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+for (const [mode, title] of [
+  ["two-store-removal", "desktop deletion preserves its owner on refusal and recovers by exact ID on cold restart"],
+  ["retained-goal", "removing a conversation preserves only the files of surviving goals until their final removal"],
+  ["instruction-edits", "desktop rule edits preserve intervening file changes and acknowledge identical retries"],
+  ["model-service-edits", "model service catalog edits commute appends, surface conflicts, and survive settings writes"],
+  ["legacy-goals", "the durable goal catalogue owns startup and a failed legacy import stays recoverable"],
+  ["legacy-history", "retired Harness sessions publish together only after a durable catalogue write"],
+  ["formal-root", "the child host uses the formal profile explicitly selected by its desktop owner"],
+  ["profile-root", "the standalone desktop host opens its real Harness inside the selected application profile"],
+  ["debounce", "a dispatched native session debounce cannot overwrite a newer save"],
+  ["asgi-recovery", "ASGI startup recovers interrupted output from a single catalogue hydration"],
+  ["lifespan", "host shutdown always closes producers and flushes the final session snapshot"],
+]) {
+  test(title, async () => {
+    const residue = join(process.cwd(), "codex", "运行残留");
+    await mkdir(residue, { recursive: true });
+    const root = await mkdtemp(join(residue, `session-${mode}-`));
+    try {
+      const result = spawnSync("python3", ["-I", "-B", "tests/fixtures/session-snapshot-check.py", root, mode], { encoding: "utf8", timeout: 15000 });
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}

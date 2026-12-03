@@ -55,6 +55,7 @@ export interface IntentOrigin {
   sourceSessionId?: string;
   scheduleId?: string;
   workflowRunId?: string;
+  workflowDispatchId?: string;
 }
 
 export interface RunCompletion {
@@ -155,6 +156,8 @@ export interface RunCheckpoint {
 }
 
 export interface RunSnapshot {
+  /** Execution stopped before its journal outcome could be confirmed. */
+  historyPending?: boolean;
   engineId?: AgentEngineId;
   runId: string;
   turnId?: string;
@@ -343,6 +346,8 @@ export interface RuntimeEvent<TPayload = unknown> {
 }
 
 export interface SessionSnapshot {
+  /** A live projection only, while stopped work awaits a journal receipt. */
+  historyPending?: boolean;
   id: string;
   title: string;
   workingDirectory: string;

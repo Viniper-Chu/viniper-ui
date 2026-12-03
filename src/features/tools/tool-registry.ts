@@ -1,3 +1,4 @@
+import { cloneJson } from "../../core/json-snapshot";
 import { ToolAuthorizationScope, ToolPresentation, ToolRequest } from "../../core/contracts";
 import { JsonSchema, ProviderActivityEvent, ProviderToolDefinition } from "../../core/provider-contracts";
 import { ToolResourceClaim } from "./resource-lock";
@@ -28,6 +29,7 @@ export interface ToolExecutionContext {
   extensionSnapshot?: ExtensionRunSnapshot;
   frozenRunContext?: FrozenRunContext;
   codeSubcallInvoker?: (input: CodeSubcallInput) => Promise<CodeSubcallResult>;
+  analyzeImage?: (image: string, prompt: string) => Promise<{ text: string; usage?: ToolResult["providerUsage"] }>;
   onProviderActivity?: (event: ProviderActivityEvent) => Promise<void>;
   signal: AbortSignal;
 }
@@ -93,14 +95,10 @@ export class ToolRegistry {
       .map(({ name, description, inputSchema, readOnly }) => ({
         name,
         description,
-        inputSchema: clone(inputSchema),
+        inputSchema: cloneJson(inputSchema),
         readOnly,
         permission: readOnly ? "auto-read-only" as const : "approval-required" as const,
       }))
       .sort((left, right) => left.name.localeCompare(right.name, "en"));
   }
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
 }

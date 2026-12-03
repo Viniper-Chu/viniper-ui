@@ -56,7 +56,7 @@ export class RunSteeringService {
       const current = this.receipts.get(id)!;
       const claimed = { ...current, status: "delivered" as const, updatedAt: this.now() };
       this.receipts.set(id, claimed);
-      return clone(claimed);
+      return structuredClone(claimed);
     });
   }
 
@@ -71,7 +71,7 @@ export class RunSteeringService {
       const current = this.receipts.get(id)!;
       const cleared = { ...current, status: "cleared" as const, updatedAt: this.now(), reason: "运行取消时清空。" };
       this.receipts.set(id, cleared);
-      return clone(cleared);
+      return structuredClone(cleared);
     });
   }
 
@@ -79,7 +79,7 @@ export class RunSteeringService {
     return [...this.receipts.values()]
       .filter((receipt) => !runId || receipt.runId === runId)
       .sort((left, right) => left.createdAt - right.createdAt)
-      .map(clone);
+      .map(message => structuredClone(message));
   }
 
   private enqueue(runId: string, kind: SteeringKind, payload: SteeringReceipt["payload"], wakeRequested: boolean): SteeringReceipt {
@@ -92,17 +92,13 @@ export class RunSteeringService {
       kind,
       status: accepted ? "queued" : "rejected",
       wakeRequested: accepted && wakeRequested,
-      payload: clone(payload),
+      payload: structuredClone(payload),
       ...(accepted ? {} : { reason: "运行不存在或已结束；空闲运行不会被 inject 唤醒。" }),
       createdAt: timestamp,
       updatedAt: timestamp,
     };
     this.receipts.set(receipt.id, receipt);
     if (accepted) this.pendingByRun.set(runId, [...(this.pendingByRun.get(runId) ?? []), receipt.id]);
-    return clone(receipt);
+    return structuredClone(receipt);
   }
-}
-
-function clone<T>(value: T): T {
-  return structuredClone(value);
 }

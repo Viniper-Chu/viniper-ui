@@ -1,3 +1,5 @@
+import { sameProjectRoot } from "../../core/project-root";
+import type {ProjectIndexFiles, ProjectIndexRecord, ProjectIndexScope} from "../../core/project-index-contracts";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import {
@@ -150,7 +152,7 @@ interface RecoveryManifest {
   restoredAt?: number;
 }
 
-export class NodeProjectFilesystem implements ProjectFilesystem {
+export class NodeProjectFilesystem implements ProjectFilesystem, ProjectIndexFiles {
   private protectedRootsPromise?: Promise<string[]>;
   private readonly workspaceRoots: string[] = [];
 
@@ -158,12 +160,12 @@ export class NodeProjectFilesystem implements ProjectFilesystem {
 
   /** Host-owned isolated worktrees are inside the Preview data root but are still explicit user project roots. */
   allowWorkspaceRoot(path: string): void {
-    const root = resolve(path).replace(/[\\/]+$/u, "");
+    const root = resolve(path);
     if (!this.workspaceRoots.some((item) => sameCanonicalPath(item, root))) this.workspaceRoots.push(root);
   }
 
   async canonicalizeProjectRoot(path: string): Promise<string> {
-    const candidate = resolve(path.trim());
+    const candidate = resolve(path);
     let metadata;
     try {
       metadata = await stat(candidate);
@@ -188,6 +190,54 @@ export class NodeProjectFilesystem implements ProjectFilesystem {
     return canonical;
   }
 
+  private async excludedFromListing(path: string, absolute: string): Promise<boolean> {
+    return isNoiseRelative(path) || isPrivateRelative(path) || this.isProtectedPath(absolute);
+  }
+
+  async listIndexPaths(projectRoot: string): Promise<string[]> {
+    const root = await this.canonicalRoot(projectRoot);
+    const paths: string[] = [];
+    const visit = async (directory: string): Promise<void> => {
+      const target = await this.resolveTarget(root, directory, "directory");
+      const children = await readdir(target.canonical, {withFileTypes: true});
+      for (const child of children.sort((a, b) => a.name.localeCompare(b.name, "en"))) {
+        const path = joinRelative(directory, child.name);
+        if (child.isSymbolicLink() || await this.excludedFromListing(path, join(target.canonical, child.name))) continue;
+        if (child.isDirectory()) await visit(path);
+        else if (child.isFile()) paths.push(path);
+      }
+    };
+    await visit(".");
+    return paths;
+  }
+
+  async readIndexFile(projectRoot: string, path: string): Promise<Pick<ProjectIndexRecord, "path" | "modifiedAt" | "text"> | undefined> {
+    if (isNoiseRelative(path)) return undefined;
+    try {
+      const root = await this.canonicalRoot(projectRoot);
+      const target = await this.resolveTarget(root, path, "file");
+      if (isNoiseRelative(toRelative(root, target.canonical))) return undefined;
+      const file = await open(target.canonical, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+      try {
+        const metadata = await file.stat();
+        if (!metadata.isFile() || metadata.size > 128 * 1024) return undefined;
+        const buffer = Buffer.alloc(metadata.size + 1);
+        let used = 0;
+        while (used < buffer.length) {
+          const {bytesRead} = await file.read(buffer, used, buffer.length - used);
+          if (!bytesRead) break;
+          used += bytesRead;
+        }
+        if (used > metadata.size) return undefined;
+        const text = decodeUtf8(buffer.subarray(0, used));
+        return text === null ? undefined : {path: target.relativePath, modifiedAt: metadata.mtimeMs, text};
+      } finally { await file.close(); }
+    } catch {
+      // Individual unreadable or removed files are skipped by both indexing and live fallback.
+      return undefined;
+    }
+  }
+
   async list(projectRoot: string, input: ProjectListInput, signal?: AbortSignal): Promise<ProjectListResult> {
     const root = await this.canonicalRoot(projectRoot);
     const path = normalizeRelativeDisplay(input.path);
@@ -201,9 +251,7 @@ export class NodeProjectFilesystem implements ProjectFilesystem {
       for (const child of children.sort((left, right) => left.name.localeCompare(right.name, "en"))) {
         const childRelative = joinRelative(target.relativePath, child.name);
         const childAbsolute = resolve(target.absolute, child.name);
-        if (isNoiseRelative(childRelative)
-          || isPrivateRelative(childRelative)
-          || await this.isProtectedPath(childAbsolute)) {
+        if (await this.excludedFromListing(childRelative, childAbsolute)) {
           blockedCount += 1;
           continue;
         }
@@ -295,10 +343,7 @@ export class NodeProjectFilesystem implements ProjectFilesystem {
         for (const child of children.sort((left, right) => left.name.localeCompare(right.name, "en"))) {
           const childRelative = joinRelative(current.relativePath, child.name);
           const childAbsolute = resolve(current.absolute, child.name);
-          if (isNoiseRelative(childRelative)
-            || isPrivateRelative(childRelative)
-            || await this.isProtectedPath(childAbsolute)
-            || child.isSymbolicLink()) continue;
+          if (child.isSymbolicLink() || await this.excludedFromListing(childRelative, childAbsolute)) continue;
           if (childRelative.toLocaleLowerCase("zh-CN").includes(queryLower)) {
             results.push({
               path: childRelative,
@@ -1042,12 +1087,28 @@ export class NodeProjectFilesystem implements ProjectFilesystem {
   private async isProtectedPath(path: string): Promise<boolean> {
     const resolvedPath = resolve(path);
     if (this.workspaceRoots.some((workspaceRoot) => isInside(workspaceRoot, resolvedPath))) return false;
-    const protectedRoots = await (this.protectedRootsPromise ??= Promise.all(
-      (this.options.protectedRoots ?? []).map(async (root) => {
-        try { return await realpath(resolve(root)); } catch { return resolve(root); }
-      }),
-    ));
+    const protectedRoots = await this.protectedRoots();
     return protectedRoots.some((protectedRoot) => isInside(protectedRoot, resolvedPath));
+  }
+
+  async indexScope(): Promise<ProjectIndexScope> {
+    return {protectedRoots: [...new Set(await this.protectedRoots())].sort(), workspaceRoots: [...this.workspaceRoots].sort()};
+  }
+
+  private protectedRoots(): Promise<string[]> {
+    return this.protectedRootsPromise ??= Promise.all(
+      (this.options.protectedRoots ?? []).map(root => canonicalFuturePath(resolve(root))),
+    );
+  }
+}
+
+// Configuration directories may be created later under a symlinked OS temporary or home directory.
+async function canonicalFuturePath(path: string): Promise<string> {
+  try { return await realpath(path); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const parent = dirname(path);
+    return parent === path ? path : join(await canonicalFuturePath(parent), basename(path));
   }
 }
 
@@ -1271,11 +1332,7 @@ function isOpaqueId(value: string): boolean {
 }
 
 function sameCanonicalPath(left: string, right: string): boolean {
-  const normalizedLeft = resolve(left);
-  const normalizedRight = resolve(right);
-  return process.platform === "win32"
-    ? normalizedLeft.toLocaleLowerCase("en-US") === normalizedRight.toLocaleLowerCase("en-US")
-    : normalizedLeft === normalizedRight;
+  return sameProjectRoot(resolve(left), resolve(right));
 }
 
 function pathMatches(filter: string, candidate: string): boolean {

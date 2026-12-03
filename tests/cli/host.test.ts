@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { defaultCliDataRoot, parseCliHostArguments } from "../../src/platform/cli/main";
+import { createHarnessApplication } from "../../src/platform/bootstrap/create-harness-application";
+import { openRuntimeConnection } from "../../src/platform/runtime-host/runtime-connection";
+import { UnavailableSecretVault } from "../../src/platform/security/unavailable-secret-vault";
 import { acquireDataRootLease, DataRootBusyError } from "../../src/platform/persistence/data-root-lease";
 
 test("CLI host extracts an explicit data root without changing the run contract", () => {
@@ -82,4 +86,42 @@ test("data-root lease rejects a second active writer and permits reuse after rel
   const second = await acquireDataRootLease(dataRoot, "CLI 测试");
   await second.release();
   await rm(dataRoot, { recursive: true, force: true });
+});
+
+test("an incomplete or unrecognized legacy record cannot be removed by a competing writer", async () => {
+  const root = await mkdtemp(join(tmpdir(), "partial-lease-"));
+  const marker = join(root, ".agent-harness-write-lock.json");
+  try {
+    for (const record of ['{"pid":', JSON.stringify({owner: "legacy", pid: -1})]) {
+      await writeFile(marker, record);
+      await assert.rejects(async () => {
+        const lease = await acquireDataRootLease(root, "contender");
+        await lease.release();
+      }, DataRootBusyError);
+      assert.equal(await readFile(marker, "utf8"), record);
+    }
+    await writeFile(marker, JSON.stringify({pid: process.pid, owner: "legacy"}));
+    await assert.rejects(acquireDataRootLease(root, "contender"), (error: unknown) =>
+      error instanceof DataRootBusyError && error.activeOwner === "legacy");
+  } finally { await rm(root, {recursive: true, force: true}); }
+});
+
+test("a failed lease release can be retried and concurrent release calls share completion", async () => {
+  const root = await mkdtemp(join(tmpdir(), "retry-lease-"));
+  const marker = join(root, ".agent-harness-write-lock.json");
+  try {
+    const connection = await openRuntimeConnection(root, "first", async () => {
+      const bundle = await createHarnessApplication({dataRoot: root, workingDirectory: root, assetsRoot: process.cwd(),
+        secretVault: new UnavailableSecretVault()});
+      return bundle.application;
+    });
+    await rename(marker, marker + ".held");
+    await mkdir(marker);
+    await assert.rejects(connection.dispose());
+    await rm(marker, {recursive: true});
+    await rename(marker + ".held", marker);
+    await Promise.all([connection.dispose(), connection.dispose()]);
+    const next = await acquireDataRootLease(root, "next");
+    await next.release();
+  } finally { await rm(root, {recursive: true, force: true}); }
 });

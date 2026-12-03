@@ -180,3 +180,15 @@ test("P3 TTY/plain and JSONL expose terminal exit status and bounded channel met
   assert.equal((parsed.data.presentation as { exitCode: number }).exitCode, 7);
   assert.equal(jsonl.text.includes("\u001b["), false);
 });
+
+test("human-readable output strips linked terminal labels while JSONL preserves the original record", () => {
+  const data = {text: "\u001b]8;;https://example.invalid/report\u0007查看报告\u001b]8;;\u0007", nextOffset: null};
+  const event = {schemaVersion: 1 as const, type: "terminal.output" as const, timestamp: 1, data};
+  const screen = new MemoryOutput(false);
+  new ChineseTtyPresenter(screen).present(event);
+  assert.match(screen.text, /查看报告/u);
+  assert.doesNotMatch(screen.text, /example\.invalid|\u001b|\u0007/u);
+  const machine = new MemoryOutput(false);
+  new JsonlPresenter(machine).present(event);
+  assert.deepEqual(JSON.parse(machine.text), event);
+});

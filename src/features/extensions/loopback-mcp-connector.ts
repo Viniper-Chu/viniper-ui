@@ -1,3 +1,4 @@
+import { requireExtensionEndpoint } from "./extension-endpoint";
 import { PRODUCT_VERSION } from "../../core/contracts";
 
 /** Minimal host-owned MCP JSON-RPC connector.  Only loopback HTTP endpoints
@@ -19,10 +20,7 @@ export interface LoopbackMcpSnapshot {
 }
 
 export async function connectLoopbackMcp(endpoint: string): Promise<LoopbackMcpSnapshot> {
-  const url = new URL(endpoint);
-  if (!(["localhost", "127.0.0.1", "::1"] as string[]).includes(url.hostname.toLowerCase())) {
-    throw new Error("OUTBOUND_NETWORK_BLOCKED");
-  }
+  const url = requireExtensionEndpoint(endpoint);
   let nextId = 0;
   const request = async (method: string, params: Record<string, unknown> = {}): Promise<any> => {
     const requestFn = globalThis.fetch;

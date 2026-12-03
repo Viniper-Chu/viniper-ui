@@ -1,60 +1,46 @@
 import { safeStorage } from "electron";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
 import { SecretVault } from "../../core/ports";
+import { clearEncryptedRecord, readEncryptedRecords, updateEncryptedRecords } from "./encrypted-records.js";
 
 export class SafeStorageSecretVault implements SecretVault {
-  constructor(private readonly encryptedPath: string) {}
+  constructor(private readonly encryptedPath: string, private readonly storage = safeStorage) {}
 
   isEncryptionAvailable(): boolean {
-    return safeStorage.isEncryptionAvailable();
+    return this.storage.isEncryptionAvailable();
   }
 
   async setSecret(id: string, value: string): Promise<void> {
-    if (!this.isEncryptionAvailable()) throw new Error("系统安全存储不可用，密钥未保存。 ");
-    const records = await this.loadEncrypted();
-    records[id] = (await safeStorage.encryptStringAsync(value)).toString("base64");
-    await this.saveEncrypted(records);
+    if (!this.isEncryptionAvailable()) throw new Error("系统安全存储不可用，密钥未保存。");
+    const encoded = (await this.storage.encryptStringAsync(value)).toString("base64");
+    updateEncryptedRecords(this.encryptedPath, records => { records[id] = encoded; });
   }
 
   async readSecret(id: string): Promise<string | null> {
     if (!this.isEncryptionAvailable()) return null;
-    const records = await this.loadEncrypted();
-    const encoded = records[id];
-    if (!encoded) return null;
+    const encoded = readEncryptedRecords(this.encryptedPath)[id];
+    if (typeof encoded !== "string" || !encoded) return null;
+    let decrypted;
     try {
-      const decrypted = await safeStorage.decryptStringAsync(Buffer.from(encoded, "base64"));
-      if (decrypted.shouldReEncrypt) {
-        records[id] = (await safeStorage.encryptStringAsync(decrypted.result)).toString("base64");
-        await this.saveEncrypted(records);
-      }
-      return decrypted.result;
+      decrypted = await this.storage.decryptStringAsync(Buffer.from(encoded, "base64"));
     } catch {
-      throw new Error("已保存密钥无法由当前系统账户解密。 ");
+      throw new Error("已保存密钥无法由当前系统账户解密。");
     }
+    if (decrypted.shouldReEncrypt) {
+      const migrated = (await this.storage.encryptStringAsync(decrypted.result)).toString("base64");
+      updateEncryptedRecords(this.encryptedPath, records => {
+        if (records[id] !== encoded) return false;
+        records[id] = migrated;
+      });
+    }
+    return decrypted.result;
   }
 
   async deleteSecret(id: string): Promise<void> {
-    const records = await this.loadEncrypted();
-    delete records[id];
-    await this.saveEncrypted(records);
+    clearEncryptedRecord(this.encryptedPath, id);
   }
 
   async isConfigured(id: string): Promise<boolean> {
-    return Boolean((await this.loadEncrypted())[id]);
-  }
-
-  private async loadEncrypted(): Promise<Record<string, string>> {
-    try {
-      return JSON.parse(await readFile(this.encryptedPath, "utf8")) as Record<string, string>;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
-      throw new Error("安全存储文件无法读取。 ");
-    }
-  }
-
-  private async saveEncrypted(records: Record<string, string>): Promise<void> {
-    await mkdir(dirname(this.encryptedPath), { recursive: true });
-    await writeFile(this.encryptedPath, JSON.stringify(records, null, 2), "utf8");
+    const encoded = readEncryptedRecords(this.encryptedPath)[id];
+    return typeof encoded === "string" && encoded.length > 0;
   }
 }

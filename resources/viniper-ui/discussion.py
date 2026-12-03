@@ -166,7 +166,7 @@ def room_background(messages, text):
     return history
 
 
-async def discussion_events(transport, session, session_id, text, members, permission, attachments):
+async def discussion_events(transport, session, session_id, text, members, permission, attachments, *, queue_item_id="", first_message_saved=False):
     """One shared outcome. Honor explicit recipients, or let the lead hand off the work."""
     by_name = {m["name"]: m for m in members}
     explicit = addressed(text.strip(), members)
@@ -224,7 +224,8 @@ async def discussion_events(transport, session, session_id, text, members, permi
                 clipped = reply if len(reply) <= 6000 else reply[:3000] + "\n[中段省略]\n" + reply[-3000:]
                 effective_history.append(f"{who}：{clipped}")
         stream = transport.stream(session_id, prompt, member["model"], permission, attachments,
-                                  suppress_user_message=bool(spoken or correction), display_prompt=text, speaker=name, room_history=effective_history, verify_final_math=verify_math)
+                                  suppress_user_message=bool(first_message_saved or spoken or correction), display_prompt=text, speaker=name, room_history=effective_history, verify_final_math=verify_math,
+                                  **({"queue_item_id": queue_item_id} if queue_item_id and not spoken and not correction else {}))
         advanced = False
         try:
             async for event in stream:

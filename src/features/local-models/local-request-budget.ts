@@ -8,29 +8,40 @@ type ToolExchange = { request: Message; calls: ToolCall[]; receipts: Message[] }
 
 interface SessionCompactionAnchor {
   coveredCount: number;
-  coveredFingerprint: string;
   summaryContent: string;
 }
 
-const MAX_SESSION_ANCHORS = 64;
-const sessionCompactionAnchors = new Map<string, SessionCompactionAnchor>();
-
-function rememberAnchor(sessionKey: string, anchor: SessionCompactionAnchor): void {
-  sessionCompactionAnchors.delete(sessionKey);
-  sessionCompactionAnchors.set(sessionKey, anchor);
-  if (sessionCompactionAnchors.size > MAX_SESSION_ANCHORS) {
-    const oldest = sessionCompactionAnchors.keys().next().value;
-    if (oldest !== undefined) sessionCompactionAnchors.delete(oldest);
-  }
+export interface LocalDeploymentContext {
+  readonly history: LocalCompactionHistory;
+  loadPolicy(endpoint: string): LocalAgentPolicy | undefined;
+  capture?(local: boolean, prompt?: string): {
+    frame(data: string): void;
+    finish(reason: string): Promise<void>;
+  } | undefined;
 }
 
-function fingerprintMessages(slice: readonly Message[]): string {
-  if (!slice.length) return "0";
-  const first = slice[0];
-  const last = slice[slice.length - 1];
-  const head = typeof first.content === "string" ? first.content.slice(0, 96) : JSON.stringify(first.tool_calls ?? "").slice(0, 96);
-  const tail = typeof last.content === "string" ? last.content.slice(-96) : JSON.stringify(last.tool_calls ?? "").slice(-96);
-  return `${slice.length}:${first.role}:${head.length}:${head}|${last.role}:${tail.length}:${tail}`;
+/** Per-Harness reusable excerpts. Token counting and model output never cross host or deployment scope. */
+export class LocalCompactionHistory {
+  private readonly anchors = new Map<string, SessionCompactionAnchor>();
+
+  remember(key: string, coveredCount: number, summaryContent: string): void {
+    this.anchors.delete(key);
+    this.anchors.set(key, { coveredCount, summaryContent });
+    if (this.anchors.size > 64) this.anchors.delete(this.anchors.keys().next().value!);
+  }
+
+  apply(key: string, messages: Message[]): Message[] | undefined {
+    const anchor = this.anchors.get(key);
+    if (!anchor) return;
+    const start = messages.findIndex(message => message.role !== "system");
+    const end = start + anchor.coveredCount;
+    if (start < 0 || messages[end]?.role !== "user" ||
+        formatHistorySummary(messages.slice(start, end)) !== anchor.summaryContent) return;
+    this.remember(key, anchor.coveredCount, anchor.summaryContent);
+    const original = [...messages];
+    messages.splice(start, anchor.coveredCount, { role: "assistant", content: anchor.summaryContent });
+    return original;
+  }
 }
 
 function formatHistorySummary(old: readonly Message[]): string {
@@ -42,10 +53,6 @@ function formatHistorySummary(old: readonly Message[]): string {
   return `历史摘录（细节已省略，完整原文保留在会话中）。历史任务不自动重做，以当前用户要求为准。\n${excerpts}`;
 }
 
-export function clearLocalCompactionAnchors(): void {
-  sessionCompactionAnchors.clear();
-}
-
 /** Count the rendered wire request, not the accounting estimate or just history. */
 export async function boundLocalRequest(
   body: Record<string, unknown>,
@@ -54,7 +61,7 @@ export async function boundLocalRequest(
   signal: AbortSignal,
   imageTokens = 0,
   roomHistory: readonly string[] = [],
-  sessionKey?: string,
+  session?: { id: string; history: LocalCompactionHistory },
 ): Promise<LocalContextReduction> {
   const endpoint = new URL(policy.endpoint).origin;
   const json = async (route: string, value: unknown): Promise<any> => {
@@ -126,22 +133,8 @@ export async function boundLocalRequest(
     }
     return {...base, inputBefore, inputAfter, historyTurns:base.historyTurns + roomHistory.length - retained};
   }
-  const rawOriginalMessages = sessionKey ? [...messages] : undefined;
-  if (sessionKey) {
-    const anchor = sessionCompactionAnchors.get(sessionKey);
-    const initStart = messages.findIndex((message) => message.role !== "system");
-    const initRevUser = [...messages].reverse().findIndex((message) => message.role === "user");
-    const initLive = initRevUser < 0 ? -1 : messages.length - 1 - initRevUser;
-    if (
-      anchor
-      && initStart >= 0
-      && initLive >= initStart + anchor.coveredCount
-      && fingerprintMessages(messages.slice(initStart, initStart + anchor.coveredCount)) === anchor.coveredFingerprint
-    ) {
-      rememberAnchor(sessionKey, anchor);
-      messages.splice(initStart, anchor.coveredCount, { role: "assistant", content: anchor.summaryContent });
-    }
-  }
+  const key = session ? JSON.stringify([session.id, policy.endpoint, policy.model, limit, outputReserved]) : "";
+  const rawOriginalMessages = session?.history.apply(key, messages);
   const inputBefore = await count();
   if (inputBefore <= limit) return { inputBefore, inputAfter: inputBefore, outputReserved, historyTurns: 0, toolResults: 0 };
   let inputAfter = inputBefore, historyTurns = 0;
@@ -156,11 +149,10 @@ export async function boundLocalRequest(
   const start = messages.findIndex((message) => message.role !== "system");
   if (live > start && start >= 0) {
     const allOld = messages.slice(start, live);
-    // Hysteresis: when sessionKey is tracked and there are enough prior messages,
+    // Hysteresis: when a session is tracked and there are enough prior messages,
     // keep the most recent completed turn intact if doing so drops below 72% of limit,
     // so subsequent turns append cleanly onto an immutable summary prefix.
-    let coveredCount = allOld.length;
-    if (sessionKey && allOld.length >= 4) {
+    if (session && allOld.length >= 4) {
       const lastOldUserOffset = allOld.slice(0, -1).map((m) => m.role).lastIndexOf("user");
       if (lastOldUserOffset >= 2) {
         const candidateOld = allOld.slice(0, lastOldUserOffset);
@@ -169,14 +161,9 @@ export async function boundLocalRequest(
         messages.splice(start, candidateOld.length, { role: "assistant", content: candidateSummary });
         const candidateTokens = await count();
         if (candidateTokens <= Math.floor(limit * 0.72)) {
-          coveredCount = candidateOld.length;
           historyTurns = candidateOld.filter((message) => message.role === "user").length;
           inputAfter = candidateTokens;
-          rememberAnchor(sessionKey, {
-            coveredCount,
-            coveredFingerprint: fingerprintMessages(candidateOld),
-            summaryContent: candidateSummary,
-          });
+          session.history.remember(key, candidateOld.length, candidateSummary);
         } else {
           messages.splice(0, messages.length, ...snapshot);
         }
@@ -187,13 +174,7 @@ export async function boundLocalRequest(
       const summaryContent = formatHistorySummary(allOld);
       messages.splice(start, live - start, { role: "assistant", content: summaryContent });
       inputAfter = await count();
-      if (sessionKey) {
-        rememberAnchor(sessionKey, {
-          coveredCount: allOld.length,
-          coveredFingerprint: fingerprintMessages(allOld),
-          summaryContent,
-        });
-      }
+      session?.history.remember(key, allOld.length, summaryContent);
     }
   }
   // The live turn can contain many completed operations, including entire

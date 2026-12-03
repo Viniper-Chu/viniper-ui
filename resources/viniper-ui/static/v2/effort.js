@@ -1,4 +1,4 @@
-const levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+import levels from "../reasoning-levels.json" with { type: "json" };
 const canonical = id => id === "off" ? "none" : id;
 export const effortLabel = id => id === "auto" ? "自动" : canonical(id) || "模型默认";
 

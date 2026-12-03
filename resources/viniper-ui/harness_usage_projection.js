@@ -14,14 +14,9 @@ function nonNegativeNumber(value) {
   return Number.isFinite(number) ? Math.max(0, Math.trunc(number)) : 0;
 }
 
-function projectLatestRunUsage(snapshot, sessionId, runId) {
-  const telemetry = snapshot && typeof snapshot === "object" ? snapshot.telemetry : null;
-  const sessions = Array.isArray(telemetry?.sessions) ? telemetry.sessions : [];
-  const summary = sessions.find((item) => String(item?.sessionId || "") === String(sessionId || ""));
-  const latest = summary?.latestRun;
-  if (!latest || (runId && String(latest.runId || "") !== String(runId || ""))) return null;
-
-  const raw = latest.usage && typeof latest.usage === "object" ? latest.usage : {};
+function projectRunUsage(record) {
+  if (!record?.runId || !record.sessionId || !record.usage) return null;
+  const raw = record.usage;
   const usage = {};
   for (const [providerName, ledgerName] of USAGE_FIELDS) usage[providerName] = nonNegativeNumber(raw[ledgerName]);
   usage.input_tokens = Math.max(0, usage.input_tokens - usage.cache_read_input_tokens - usage.cache_creation_input_tokens);
@@ -32,13 +27,13 @@ function projectLatestRunUsage(snapshot, sessionId, runId) {
   if (typeof raw.outputMs === "number" && Number.isFinite(raw.outputMs) && raw.outputMs >= 0) {
     usage.output_ms = Math.round(raw.outputMs);
   }
-  const source = latest.status === "reconciled" && raw.source === "provider" ? "provider" : "estimated";
+  const source = record.status === "reconciled" && raw.source === "provider" ? "provider" : "estimated";
   usage.source = source;
   return {
     type: "runtime.usage",
-    session_id: String(sessionId || ""),
-    run_id: String(runId || ""),
-    status: String(latest.status || "unreconciled"),
+    session_id: record.sessionId,
+    run_id: record.runId,
+    status: String(record.status || "unreconciled"),
     source,
     usage,
   };
@@ -54,4 +49,4 @@ function usageProjectionSignature(event) {
   });
 }
 
-module.exports = { projectLatestRunUsage, usageProjectionSignature };
+module.exports = { projectRunUsage, usageProjectionSignature };

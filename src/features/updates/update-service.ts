@@ -1,3 +1,5 @@
+import { errorMessage } from "../../core/runtime-error-contracts";
+import { isLoopbackEndpoint } from "../../core/loopback";
 import { PRODUCT_VERSION } from "../../core/contracts";
 import { UpdateChannel, UpdateFeed, UpdateSnapshot, UpdateStatus } from "../../core/cp7-contracts";
 
@@ -20,7 +22,7 @@ export class UpdateService {
   private downloadedPath?: string;
 
   constructor(options: UpdateServiceOptions = {}) {
-    this.transport = options.officialEndpoint && !isLoopback(options.officialEndpoint) ? undefined : options.transport;
+    this.transport = options.officialEndpoint && !isLoopbackEndpoint(options.officialEndpoint) ? undefined : options.transport;
     this.state = { channel: "preview", status: "idle", currentVersion: options.currentVersion ?? PRODUCT_VERSION, officialSourceConfigured: Boolean(this.transport), activeRunCount: 0 };
   }
 
@@ -40,7 +42,7 @@ export class UpdateService {
       this.state = { ...this.state, status: "available", availableVersion: this.feed.version, notes: this.feed.notes };
       return this.snapshot();
     } catch (error) {
-      this.state = { ...this.state, status: "failed", failure: error instanceof Error ? error.message : String(error) };
+      this.state = { ...this.state, status: "failed", failure: errorMessage(error) };
       return this.snapshot();
     }
   }
@@ -53,7 +55,7 @@ export class UpdateService {
       this.downloadedPath = (await this.transport.download(this.feed.asset)).path;
       return this.setStatus("ready");
     } catch (error) {
-      this.state = { ...this.state, status: "failed", failure: error instanceof Error ? error.message : String(error) };
+      this.state = { ...this.state, status: "failed", failure: errorMessage(error) };
       return this.snapshot();
     }
   }
@@ -67,19 +69,10 @@ export class UpdateService {
       this.state = { ...this.state, currentVersion: this.feed?.version ?? this.state.currentVersion };
       return this.setStatus("installed");
     } catch (error) {
-      this.state = { ...this.state, status: "failed", failure: error instanceof Error ? error.message : String(error) };
+      this.state = { ...this.state, status: "failed", failure: errorMessage(error) };
       return this.snapshot();
     }
   }
 
   private setStatus(status: UpdateStatus): UpdateSnapshot { this.state = { ...this.state, status }; return this.snapshot(); }
-}
-
-function isLoopback(endpoint: string): boolean {
-  try {
-    const url = new URL(endpoint);
-    return url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]";
-  } catch {
-    return false;
-  }
 }

@@ -1,4 +1,4 @@
-import { ProviderProfile, ProviderProfileConfiguration } from "../../core/provider-contracts";
+import type { ProtocolProviderOptions } from "./protocols/shared/protocol-helpers";
 import { ModelProvider } from "./model-provider";
 import { AnthropicMessagesProvider } from "./protocols/anthropic-messages/anthropic-messages-provider";
 import { GeminiInteractionsProvider } from "./protocols/gemini-interactions/gemini-interactions-provider";
@@ -7,13 +7,7 @@ import { OpenAIResponsesProvider } from "./protocols/openai-responses/openai-res
 import { SenseNovaProvider } from "./protocols/sensenova/sensenova-provider";
 import { isProviderCapabilityEnabled } from "./provider-capabilities";
 
-export function createProfileProvider(input: {
-  profile: ProviderProfile;
-  configuration: ProviderProfileConfiguration;
-  resolveSecret(fieldId: string): Promise<string | null>;
-  fetchImpl?: typeof fetch;
-  allowExternalNetwork?: boolean;
-}): ModelProvider {
+export function createProfileProvider(input: ProtocolProviderOptions): ModelProvider {
   let provider: ModelProvider;
   switch (input.profile.protocol) {
     case "openai-responses": provider = new OpenAIResponsesProvider(input); break;

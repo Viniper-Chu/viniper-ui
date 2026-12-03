@@ -1,3 +1,4 @@
+import { cloneOptionalJson } from "../../core/json-snapshot";
 import {
   ProviderCatalogSnapshot,
   ProviderProfile,
@@ -22,18 +23,18 @@ export class ProviderProfileCatalog {
   constructor(profiles: ProviderProfile[] = PROVIDER_PROFILES) {
     for (const profile of profiles) {
       if (this.profiles.has(profile.id)) throw new Error(`Provider profile '${profile.id}' 重复。`);
-      this.profiles.set(profile.id, clone(profile));
+      this.profiles.set(profile.id, cloneOptionalJson(profile));
     }
   }
 
   list(): ProviderProfile[] {
-    return [...this.profiles.values()].map(clone);
+    return [...this.profiles.values()].map(cloneOptionalJson);
   }
 
   get(profileId: string): ProviderProfile {
     const profile = this.profiles.get(profileId);
     if (!profile) throw new Error(`未知 Provider profile '${profileId}'。`);
-    return clone(profile);
+    return cloneOptionalJson(profile);
   }
 
   normalizeSettings(
@@ -107,10 +108,10 @@ export class ProviderProfileCatalog {
     isSecretConfigured: (secretId: string) => boolean,
   ): ProviderProfileState {
     const profile = this.effectiveProfile(settings, profileId);
-    const configuration = clone(settings.profiles[profileId] ?? defaultConfiguration(profile));
+    const configuration = cloneOptionalJson(settings.profiles[profileId] ?? defaultConfiguration(profile));
     const configuredFields = profile.auth.map((field) => ({
       fieldId: field.id,
-      configured: isSecretConfigured(providerSecretId(profile.id, field.id)),
+      configured: configuration.pendingCredentialField !== field.id && isSecretConfigured(providerSecretId(profile.id, field.id)),
     }));
     const endpoint = configuration.endpoint?.trim() || profile.endpoint.defaultUrl;
     const endpointReady = Boolean(endpoint && /^https?:\/\//u.test(endpoint));
@@ -128,7 +129,7 @@ export class ProviderProfileCatalog {
       selectable: endpointReady && credentialsReady && modelReady,
       realApiStatus: "REAL_API_UNPROVEN",
       network: networkSnapshot(configuration.network ?? defaultNetworkSettings()),
-      geminiServerState: clone(configuration.geminiServerState ?? defaultGeminiServerState()),
+      geminiServerState: cloneOptionalJson(configuration.geminiServerState ?? defaultGeminiServerState()),
     };
   }
 }
@@ -172,13 +173,19 @@ function normalizeConfiguration(
   profile: ProviderProfile,
   input: ProviderProfileConfiguration,
 ): ProviderProfileConfiguration {
-  const cloned = clone(input) as ProviderProfileConfiguration & {
+  const cloned = cloneOptionalJson(input) as ProviderProfileConfiguration & {
     customCapabilities?: Record<string, boolean>;
   };
   const legacyCapabilities = cloned.customCapabilities;
   delete cloned.customCapabilities;
   const savedModels = [...new Set((input.models ?? []).map((model) => model.trim()).filter(Boolean))];
   const models = savedModels.length ? savedModels : [...(profile.currentModels ?? [])];
+  const modelCatalog = normalizeModelCatalog(input.modelCatalog);
+  const interrupted = input.connectionState === "checking" || modelCatalog.status === "checking";
+  if (interrupted) {
+    modelCatalog.status = modelCatalog.lastSuccessfulAt == null ? "unknown" : (modelCatalog.removedModelIds.length ? "changed" : "current");
+    modelCatalog.message = "上次模型列表检查已中断；已保留此前的模型信息。";
+  }
   return {
     ...defaultConfiguration(profile),
     ...cloned,
@@ -188,17 +195,18 @@ function normalizeConfiguration(
     selectedModel: input.selectedModel && models.includes(input.selectedModel)
       ? input.selectedModel
       : models[0],
-    enabledCapabilitiesByModel: clone(
+    enabledCapabilitiesByModel: cloneOptionalJson(
       input.enabledCapabilitiesByModel
       ?? (legacyCapabilities ? { "*": legacyCapabilities } : defaultConfiguration(profile).enabledCapabilitiesByModel),
     ),
-    modelCatalog: normalizeModelCatalog(input.modelCatalog),
+    modelCatalog,
+    ...(interrupted ? { connectionState: "ready" as const, message: modelCatalog.message } : {}),
     network: normalizeNetworkSettings(input.network),
     geminiServerState: normalizeGeminiServerState(input.geminiServerState),
   };
 }
 
-function defaultModelCatalog(): ModelCatalogState {
+export function defaultModelCatalog(): ModelCatalogState {
   return { status: "unknown", removedModelIds: [], message: "模型目录尚未刷新。" };
 }
 
@@ -239,7 +247,7 @@ function normalizeGeminiServerState(input: GeminiServerStateSettings | undefined
   return {
     ...base,
     ...(input?.enabled ? { enabled: true } : {}),
-    ...(input?.boundary ? { boundary: clone(input.boundary) } : {}),
+    ...(input?.boundary ? { boundary: cloneOptionalJson(input.boundary) } : {}),
   };
 }
 
@@ -255,9 +263,4 @@ function networkSnapshot(input: ProviderNetworkSettings): ProviderProfileState["
     customCaConfigured: Boolean(input.customCaRef),
     tlsVerification: "required",
   };
-}
-
-function clone<T>(value: T): T {
-  if (value === undefined) return value;
-  return JSON.parse(JSON.stringify(value)) as T;
 }

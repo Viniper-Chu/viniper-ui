@@ -66,7 +66,12 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     receipt = json.loads(value['messages'][-1]['content'])
                     assert receipt['transactions'][0]['status'] == 'committed' and receipt['readback'][0]['rows'] == [[literal]]
-            elif scenario == 'readonly':
+            elif scenario in ('readonly', 'failed-continuation'):
+                if scenario == 'failed-continuation' and step:
+                    assert value['messages'][-1]['role'] == 'tool'
+                    self.send_response(401)
+                    self.end_headers()
+                    return
                 assert requests[-1]['tools'] == ['file.read']
                 if step == 0: call = ('file.read', {'path': str(root/'核对.md')})
             if call:
@@ -160,12 +165,8 @@ profile.write_text(json.dumps({**profile_data, 'authentication': {'kind': 'secre
 assert not local_placeholder_auth(endpoint, 'qwen-local')
 profile.write_text(json.dumps(profile_data))
 
-projection = next(node for node in server_source.body if isinstance(node, ast.FunctionDef) and node.name == 'record_local_context_budget')
 ledger = ContextUsageLedger(root/'context-usage.json')
-scope = {'Any': object, 'context_usage_ledger': lambda: ledger,
-         'context_usage_payload': lambda sid, model: ledger.get(sid, model=model, context_limit=16384).as_dict()}
-exec(compile(ast.Module(body=[projection], type_ignores=[]), '<server context projection>', 'exec'), scope)
-usage = scope['record_local_context_budget']('local-window', {'input_tokens': 1082, 'context_tokens': 16384}, 'qwen-local')
+usage = ledger.record_budget('local-window', {'input_tokens': 1082, 'context_tokens': 16384}, model='qwen-local')
 assert usage['source'] == 'real' and usage['used_tokens'] == 1082 and usage['context_limit'] == 16384, usage
 assert (root/'context-usage.json').is_file()
 
@@ -175,23 +176,48 @@ async def main():
     port = HarnessApplicationPort(runtime_script=repository/'resources/viniper-ui/harness_runtime_bridge.js', runtime_data_root=root/'data')
     (root/'核对.md').write_text('DONE')
     try:
+        await port.control('harness.snapshot')
+        settings_db = port.runtime_data_root / 'harness.sqlite'
+        with sqlite3.connect(settings_db) as con:
+            con.executescript('''
+                CREATE TABLE observed_route(endpoint TEXT, model TEXT, tools INTEGER);
+                CREATE TRIGGER record_route AFTER UPDATE ON provider_settings BEGIN
+                    INSERT INTO observed_route SELECT
+                        json_extract(new.payload_json, '$.profiles."openai-compatible".endpoint'),
+                        json_extract(new.payload_json, '$.profiles."openai-compatible".selectedModel'),
+                        json_extract(new.payload_json, '$.profiles."openai-compatible".enabledCapabilitiesByModel."qwen-local".tools');
+                END;
+            ''')
         for scenario, reasoning, raw in [
             ('no-tools', 'off', '本轮不使用工具，解方程并输出严格JSON对象，顶层只有proof、value两个字段。'),
             ('docx', 'high', f'只用 file.docx.inspect、file.docx.edit 修改 {docx}。'),
             ('sqlite', 'medium', f'只用 file.sqlite.inspect、file.sqlite.apply 更新 {database}。'),
+            ('failed-continuation', 'medium', '本轮仅使用 read_file 读取核对.md。'),
             ('readonly', 'medium', '本轮仅使用 read_file 读取核对.md。'),
         ]:
             step = 0
             events = [e async for e in port.stream(session_id='parity', prompt='Host guidance: return ordinary text.\n'+raw,
                 user_text=raw, reasoning=reasoning, model='qwen-local', workdir=str(root), permission_mode='full',
                 provider_id='custom', base_url=endpoint, host_secret_value='cpu-fixture-only')]
+            with sqlite3.connect(settings_db) as con:
+                routes = con.execute("SELECT model, tools FROM observed_route WHERE endpoint = ?", (endpoint + '/chat/completions',)).fetchall()
+                assert routes and all(row == ('qwen-local', 1) for row in routes), ('partial route saved', routes)
+                con.execute("DELETE FROM observed_route")
             assert not failures, failures
-            assert events[-1]['type'] == 'runtime.completed' and events[-1]['status'] == 'run.completed', events[-1]
             projected = [e['event'] for e in events if e.get('type') == 'provider.event']
+            if scenario == 'failed-continuation':
+                assert events[-1]['status'] == 'run.failed'
+                first_error = next(i for i, e in enumerate(projected) if e['type'] == 'runtime_error')
+                receipts = [e['turn_usage']['total_tokens'] for e in projected[:first_error]
+                            if e['type'] == 'turn_usage' and e['source'] == 'provider']
+                assert receipts == [110], ('usage before failure', receipts, [e['type'] for e in projected])
+                assert sum(e['type'] == 'tool_result' for e in projected) == 1
+                continue
+            assert events[-1]['type'] == 'runtime.completed' and events[-1]['status'] == 'run.completed', events[-1]
             budgets = [e for e in projected if e.get('type') == 'context_budget']
             assert budgets and all(e['input_tokens'] > 0 and e['context_tokens'] == 16384 for e in budgets), 'Counts must survive the real bridge redaction boundary'
             for event in budgets:
-                actual = scope['record_local_context_budget']('actual-wire', event, 'qwen-local')
+                actual = ledger.record_budget('actual-wire', event, model='qwen-local')
                 assert actual['used_tokens'] == event['input_tokens'] and actual['source'] == 'real'
             usage = [e['turn_usage'] for e in projected if e.get('type') == 'turn_usage'][-1]
             assert usage['cache_read_input_tokens'] > 0

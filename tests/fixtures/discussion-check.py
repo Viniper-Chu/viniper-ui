@@ -100,22 +100,29 @@ async def check():
     # Replace the obsolete active room model through the real update handler.
     import ast
     import copy
+    import tempfile
+    from session_snapshot_store import SessionSnapshotStore
     source = Path(__file__).resolve().parents[2]/"resources/viniper-ui/server.py"
     fn = next(n for n in ast.parse(source.read_text()).body if isinstance(n,ast.AsyncFunctionDef) and n.name=="update_session")
     fn.decorator_list = []
     original = {"discussion":True,"model":"retired","members":[{**members[0],"model":"retired"},members[2]],
                 "messages":[{"speaker":"主答","model":"retired","content":"原文"}]}
     old_messages = copy.deepcopy(original["messages"])
-    scope = {"Request":object,"safe_session":lambda _:original,"checked_room_members":lambda xs:validate_members(xs,ids),
-             "room_members":room_members, "save_sessions_to_disk":lambda:None,
-             "agent_run_coordinator":lambda:type("Idle",(),{"has_active":lambda self,sid:False})()}
-    exec(compile(ast.Module(body=[fn],type_ignores=[]),"room-update","exec"),scope)
-    class Change:
-        async def json(self):return {"members":[members[0],members[2]]}
-    await scope["update_session"]("room",Change())
-    assert original["model"]=="cloud-a" and original["messages"]==old_messages
-    original["model"]="cloud-c"
-    await scope["update_session"]("room",Change())
-    assert original["model"]=="cloud-c"
+    residue = Path(__file__).resolve().parents[2] / "codex/运行残留"
+    residue.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=residue) as tmp:
+        store = SessionSnapshotStore(Path(tmp) / "sessions.json", lambda _, row: row)
+        scope = {"Request":object,"safe_session":lambda _:original,"checked_room_members":lambda xs:validate_members(xs,ids),
+                 "room_members":room_members, "sessions":{"room":original}, "session_store":store,
+                 "agent_run_coordinator":lambda:type("Idle",(),{"has_active":lambda self,sid:False})()}
+        exec(compile(ast.Module(body=[fn],type_ignores=[]),"room-update","exec"),scope)
+        class Change:
+            async def json(self):return {"members":[members[0],members[2]]}
+        await scope["update_session"]("room",Change())
+        assert original["model"]=="cloud-a" and original["messages"]==old_messages
+        original["model"]="cloud-c"
+        await scope["update_session"]("room",Change())
+        assert original["model"]=="cloud-c"
+        assert store.load()["room"] == original
 
 asyncio.run(check())

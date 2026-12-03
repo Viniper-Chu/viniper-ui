@@ -8,7 +8,7 @@ import { ProviderEvent, ProviderRequest } from "../../src/core/provider-contract
 import { RuntimeErrorEnvelope, runtimeErrorEnvelope } from "../../src/core/runtime-error-contracts";
 import { engineScopedId, engineScopeOf, requireEngineOwnership } from "../../src/core/engine-identity";
 import { PermissionPolicy } from "../../src/features/permissions/permission-policy";
-import { applyRuntimeEvent } from "../../src/features/sessions/session-reducer";
+import { applyRuntimeEvent, applyRuntimeReceipt, restoreSessionJournal } from "../../src/features/sessions/session-reducer";
 import { createSessionSnapshot } from "../../src/features/sessions/session-factory";
 import { TokenLedger } from "../../src/features/telemetry/token-ledger";
 import { AgentRuntime } from "../../src/features/runs/agent-runtime";
@@ -221,6 +221,25 @@ test("R15 S1/S3 live and replay events share stable engine/turn/item identity an
   assert.equal(session.events.length, 1);
   assert.deepEqual(session.plan, plan);
   assert.equal(session.replayCursor, 1);
+});
+
+test("snapshot tails deduplicate overlapping event ids and sequences before live receipts resume", () => {
+  const snapshot = createSessionSnapshot("fixture", 100);
+  snapshot.replayCursor = 1;
+  const event = (id: string, sequence: number, title: string): RuntimeEvent => ({
+    id, sequence, sessionId: snapshot.id, type: "session.updated", payload: {title}, timestamp: sequence,
+  });
+  const session = restoreSessionJournal(snapshot, [
+    event("old", 1, "already represented"), event("old", 2, "duplicate id"),
+    event("second", 3, "new"), event("third", 3, "duplicate sequence"), event("third", 4, "latest"),
+  ]);
+  assert.deepEqual(session.events.map(e => e.id), ["old", "second", "third"]);
+  assert.equal(session.title, "latest");
+  const fourth = event("fourth", 5, "live");
+  assert.ok(applyRuntimeReceipt(session, {event: fourth, duplicate: false}));
+  assert.equal(applyRuntimeReceipt(session, {event: fourth, duplicate: true}), false);
+  assert.equal(session.events.length, 4);
+  assert.equal(session.title, "live");
 });
 
 test("R15 S2 negotiates a versioned capability set and applies bounded outbound backpressure", () => {

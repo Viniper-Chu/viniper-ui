@@ -1,3 +1,4 @@
+import { errorMessage } from "../../core/runtime-error-contracts";
 import { spawn } from "node:child_process";
 import { stat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
@@ -31,7 +32,7 @@ export class WindowsFileOpener implements FileOpener {
       child.unref();
       return { ok: true, path };
     } catch (error) {
-      return failure(path, "OPEN_FAILED", `系统默认应用未能启动：${error instanceof Error ? error.message : String(error)}`);
+      return failure(path, "OPEN_FAILED", `系统默认应用未能启动：${errorMessage(error)}`);
     }
   }
 }

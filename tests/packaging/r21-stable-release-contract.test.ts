@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -58,4 +58,49 @@ test("2.0 public documents describe the single-agent upgrade without user data",
     assert.doesNotMatch(document, /(?:sk-|gh[pousr]_|Bearer\s+[A-Za-z0-9._-]{12,})/iu);
     assert.doesNotMatch(document, /sessions\.json|harness\.sqlite|secrets\.enc/u);
   }
+});
+
+test("desktop readiness distinguishes two shipped revisions of the same version", () => {
+  const { statusMatchesProfile } = require(join(process.cwd(), "resources/viniper-ui/desktop/profile-owner.js"));
+  const expected = { activeProfile: "stable", preview: false, productName: "Viniper", dataDir: process.cwd(),
+    version: "3.0.1", releaseRevision: 14 };
+  const current = { ok: true, active_profile: "stable", preview: false, product_name: "Viniper", data_dir: process.cwd(),
+    version: "3.0.1", release_revision: 14 };
+  assert.equal(statusMatchesProfile(current, expected), true);
+  assert.equal(statusMatchesProfile({ ...current, release_revision: 13 }, expected), false);
+  assert.equal(statusMatchesProfile({ ...current, version: "3.0.0" }, expected), false);
+  assert.equal(statusMatchesProfile({ ...current, release_revision: undefined }, expected), false);
+});
+
+test("readiness recognizes aliases of the same data directory and keeps different profiles separate", async () => {
+  const { sharesServerDataDir } = require(join(process.cwd(), "resources/viniper-ui/desktop/profile-owner.js"));
+  const residue = join(process.cwd(), "codex", "运行残留");
+  await mkdir(residue, { recursive: true });
+  const root = await mkdtemp(join(residue, "owner-roots-"));
+  try {
+    const data = join(root, "profile");
+    const alias = join(root, "alias");
+    const other = join(root, "other");
+    await mkdir(data);
+    await mkdir(other);
+    await symlink(data, alias, process.platform === "win32" ? "junction" : "dir");
+    const status = { ok: true, active_profile: "stable", data_dir: data };
+    assert.equal(sharesServerDataDir(status, alias), true);
+    assert.equal(sharesServerDataDir(status, other), false);
+    assert.equal(sharesServerDataDir({ ...status, data_dir: "" }, process.cwd()), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("development can select a desktop profile while installed lanes retain their identity", () => {
+  const { selectDesktopProfile } = require(join(process.cwd(), "resources/viniper-ui/desktop/profile-owner.js"));
+  const source = { packaged: false, metadataProfile: "preview", previewMarker: true };
+  assert.equal(selectDesktopProfile({ ...source, requestedProfile: "stable" }), "stable");
+  assert.equal(selectDesktopProfile({ ...source, requestedProfile: "formal-runtime" }), "formal-runtime");
+  assert.equal(selectDesktopProfile(source), "preview");
+  assert.equal(selectDesktopProfile({ ...source, packaged: true, metadataProfile: "stable", envPreview: "1" }), "stable");
+  assert.equal(selectDesktopProfile({ ...source, packaged: true, requestedProfile: "stable" }), "preview");
+  assert.equal(selectDesktopProfile({ packaged: true, execPath: join("bin", "Viniper workstation.exe") }), "preview");
+  assert.equal(selectDesktopProfile({ packaged: true, envPreview: "0", previewMarker: true }), "formal-runtime");
 });

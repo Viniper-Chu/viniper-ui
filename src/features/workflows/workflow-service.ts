@@ -1,3 +1,8 @@
+import { SerialOperations } from "../../core/serial-operations";
+import type { RunCompletion } from "../../core/contracts";
+import { WorkflowSlots } from "./workflow-slots";
+import { errorMessage } from "../../core/runtime-error-contracts";
+import { cloneJson } from "../../core/json-snapshot";
 import { newId } from "../../core/ids";
 import {
   WorkflowDefinition,
@@ -25,25 +30,26 @@ export interface WorkflowServiceOptions {
 
 interface ActiveWorkflow {
   controller: AbortController;
-  childRuns: Set<string>;
+  finished: Promise<void>;
 }
 
 const EMPTY_SNAPSHOT: WorkflowSnapshot = { revision: 0, definitions: [], runs: [] };
 
 export class WorkflowService {
   private readonly now: () => number;
-  private readonly maxConcurrent: number;
-  private state: WorkflowSnapshot = clone(EMPTY_SNAPSHOT);
+  private readonly slots: WorkflowSlots;
+  private state: WorkflowSnapshot = cloneJson(EMPTY_SNAPSHOT);
   private readonly active = new Map<string, ActiveWorkflow>();
-  private readonly waiters: Array<() => void> = [];
+  private closing = false;
+  private readonly writes = new SerialOperations();
 
   constructor(private readonly options: WorkflowServiceOptions) {
     this.now = options.now ?? Date.now;
-    this.maxConcurrent = clamp(options.maxConcurrent ?? 3, 1, 8);
+    this.slots = new WorkflowSlots(options.maxConcurrent, "工作流等待已取消。");
   }
 
   async initialize(): Promise<void> {
-    this.state = clone(await this.options.persistence?.load() ?? EMPTY_SNAPSHOT);
+    this.state = cloneJson(await this.options.persistence?.load() ?? EMPTY_SNAPSHOT);
     for (const run of this.state.runs) {
       if (!["running", "queued"].includes(run.status)) continue;
       run.status = "unknown";
@@ -53,121 +59,105 @@ export class WorkflowService {
     await this.persist();
   }
 
-  dispose(): void {
-    for (const active of this.active.values()) active.controller.abort();
-    this.active.clear();
+  async dispose(): Promise<void> {
+    this.closing = true;
+    const active = [...this.active.values()];
+    for (const item of active) item.controller.abort();
+    await Promise.all(active.map(item => item.finished));
+    await this.writes.settled();
   }
 
   snapshot(): WorkflowSnapshot {
-    return clone(this.state);
+    return cloneJson(this.state);
   }
 
   async register(definition: WorkflowDefinition): Promise<WorkflowDefinition> {
-    validateDefinition(definition);
-    const existing = this.state.definitions.findIndex((item) => item.id === definition.id);
-    if (existing >= 0 && this.state.definitions[existing].revision > definition.revision) throw new Error("WORKFLOW_REVISION_OLDER");
-    if (existing >= 0) this.state.definitions[existing] = clone(definition);
-    else this.state.definitions.push(clone(definition));
-    this.state.revision += 1;
-    await this.persist();
-    return clone(definition);
+    if (this.closing) throw new Error("工作流服务正在关闭。");
+    const draft = cloneJson(definition);
+    validateDefinition(draft);
+    await this.saveDefinition(draft);
+    return cloneJson(draft);
+  }
+
+  private saveDefinition(definition: WorkflowDefinition, starting?: WorkflowRunSnapshot): Promise<void> {
+    return this.writes.run(async () => {
+      const definitions = [...this.state.definitions];
+      const index = definitions.findIndex(item => item.id === definition.id);
+      if (index >= 0 && definitions[index].revision > definition.revision) throw new Error("WORKFLOW_REVISION_OLDER");
+      if (index >= 0) definitions[index] = definition;
+      else definitions.push(definition);
+      const next = { revision: this.state.revision + 1, definitions, runs: starting ? [...this.state.runs, starting] : this.state.runs };
+      await this.options.persistence?.save(cloneJson(next));
+      this.state = next;
+    });
   }
 
   async run(input: WorkflowRunInput): Promise<WorkflowRunSnapshot> {
-    validateDefinition(input.definition);
-    await this.register(input.definition);
-    const run = createRun(input.definition, input.sessionId, this.now());
-    this.state.runs.push(run);
-    await this.persist();
-    const controller = new AbortController();
-    const forwardAbort = () => controller.abort();
-    input.signal?.addEventListener("abort", forwardAbort, { once: true });
-    this.active.set(run.id, { controller, childRuns: new Set() });
-    let acquired = false;
-    try {
-      const authorization = this.options.permission.begin({
-        sessionId: input.sessionId,
-        runId: run.id,
-        permissionMode: input.permissionMode,
-        tool: { id: run.id, name: "workflow.run", summary: input.definition.name, readOnly: false, scope: "computer" },
-        signal: controller.signal,
-      });
-      const permission = await authorization.resolution;
-      if (!permission.allowed) {
-        this.active.delete(run.id);
-        return this.failRun(run, permission.message);
-      }
-      await this.acquire(controller.signal);
-      acquired = true;
-      run.status = "running";
-      await this.persist();
-      await this.execute(run, input, controller.signal);
-      if (run.status === "running") run.status = "completed";
-      run.output = run.steps.filter((step) => step.output).map((step) => step.output).join("\n");
-      run.updatedAt = this.now();
-      await this.persist();
-      return clone(run);
-    } catch (error) {
-      run.status = controller.signal.aborted ? "cancelled" : "failed";
-      run.error = controller.signal.aborted ? "工作流已取消。" : error instanceof Error ? error.message : String(error);
-      run.updatedAt = this.now();
-      await this.persist();
-      return clone(run);
-    } finally {
-      input.signal?.removeEventListener("abort", forwardAbort);
-      this.active.delete(run.id);
-      if (acquired) this.release();
-    }
+    const owned = { ...input, definition: cloneJson(input.definition), input: cloneJson(input.input) };
+    validateDefinition(owned.definition);
+    return this.runOwned(createRun(owned.definition, owned.sessionId, this.now()), owned, false);
   }
 
   async cancel(id: string): Promise<boolean> {
     const active = this.active.get(id);
-    const run = this.state.runs.find((item) => item.id === id);
-    if (!active || !run) return false;
+    if (!active) return false;
     active.controller.abort();
-    await Promise.all([...active.childRuns].map((runId) => this.options.runtime.cancelRun(runId)));
-    run.status = "cancelled";
-    run.error = "工作流已取消。";
-    run.updatedAt = this.now();
-    await this.persist();
+    await active.finished;
     return true;
   }
 
   async recover(id: string, decision?: "reconfirm"): Promise<WorkflowRunSnapshot> {
-    const run = this.state.runs.find((item) => item.id === id);
-    const definition = run && this.state.definitions.find((item) => item.id === run.workflowId && item.revision === run.workflowRevision);
-    if (!run || !definition || run.status !== "unknown") throw new Error("WORKFLOW_RECOVERY_NOT_AVAILABLE");
+    const run = this.state.runs.find(item => item.id === id);
+    const definition = run && this.state.definitions.find(item => item.id === run.workflowId && item.revision === run.workflowRevision);
+    if (!run || !definition || run.status !== "unknown" || this.active.has(id)) throw new Error("WORKFLOW_RECOVERY_NOT_AVAILABLE");
     if (decision !== "reconfirm") throw new Error("WORKFLOW_RECOVERY_REQUIRES_REAUTHORIZATION");
-    const authorization = this.options.permission.begin({
-      sessionId: run.sessionId,
-      runId: run.id,
-      permissionMode: "auto",
-      tool: { id: run.id, name: "workflow.recover", summary: "恢复未知工作流步骤", readOnly: false, scope: "computer" },
-      signal: new AbortController().signal,
-    });
-    const permission = await authorization.resolution;
-    if (!permission.allowed) {
-      run.error = permission.message;
-      await this.persist();
-      return clone(run);
-    }
-    run.status = "running";
-    run.error = undefined;
+    return this.runOwned(run, { definition, sessionId: run.sessionId, permissionMode: "auto", input: {} }, true);
+  }
+
+  private async runOwned(run: WorkflowRunSnapshot, input: WorkflowRunInput, recovering: boolean): Promise<WorkflowRunSnapshot> {
+    if (this.closing) throw new Error("工作流服务正在关闭。");
     const controller = new AbortController();
-    this.active.set(run.id, { controller, childRuns: new Set() });
+    const signal = input.signal ? AbortSignal.any([controller.signal, input.signal]) : controller.signal;
+    let finish!: () => void;
+    const finished = new Promise<void>(resolve => { finish = resolve; });
+    this.active.set(run.id, { controller, finished });
+    let release: (() => void) | undefined;
     try {
-      await this.execute(run, { definition, sessionId: run.sessionId, permissionMode: "auto", input: {} }, controller.signal, true);
-      run.status = "completed";
+      if (!recovering) await this.saveDefinition(input.definition, run);
+      try {
+        signal.throwIfAborted();
+        const authorization = this.options.permission.begin({
+          sessionId: run.sessionId, runId: run.id, permissionMode: input.permissionMode, signal,
+          tool: { id: run.id, name: recovering ? "workflow.recover" : "workflow.run",
+            summary: recovering ? "恢复未知工作流步骤" : input.definition.name, readOnly: false, scope: "computer" },
+        });
+        const permission = await authorization.resolution;
+        signal.throwIfAborted();
+        if (permission.allowed) {
+          release = await this.slots.acquire(signal);
+          signal.throwIfAborted();
+          run.status = "running";
+          run.error = undefined;
+          await this.persist();
+          await this.execute(run, input, signal, recovering);
+          signal.throwIfAborted();
+          if (run.status === "running") run.status = "completed";
+          if (!recovering) run.output = run.steps.filter(step => step.output).map(step => step.output).join("\n");
+        } else {
+          if (!recovering) run.status = "failed";
+          run.error = permission.message;
+        }
+      } catch (error) {
+        run.status = signal.aborted ? "cancelled" : "failed";
+        run.error = signal.aborted ? "工作流已取消。" : errorMessage(error);
+      }
       run.updatedAt = this.now();
       await this.persist();
-      return clone(run);
-    } catch (error) {
-      run.status = controller.signal.aborted ? "cancelled" : "failed";
-      run.error = error instanceof Error ? error.message : String(error);
-      await this.persist();
-      return clone(run);
+      return cloneJson(run);
     } finally {
+      release?.();
       this.active.delete(run.id);
+      finish();
     }
   }
 
@@ -215,7 +205,7 @@ export class WorkflowService {
         step.status = "completed";
       } catch (error) {
         step.status = signal.aborted ? "cancelled" : "failed";
-        step.error = error instanceof Error ? error.message : String(error);
+        step.error = errorMessage(error);
         throw error;
       } finally {
         step.updatedAt = this.now();
@@ -237,7 +227,8 @@ export class WorkflowService {
       return;
     }
     if (run.mode === "parallelisation") {
-      await Promise.all(run.steps.map((step) => executeOne(step, input.definition)));
+      const results = await Promise.allSettled(run.steps.map(step => executeOne(step, input.definition)));
+      for (const result of results) if (result.status === "rejected") throw result.reason;
       return;
     }
     if (run.mode === "evaluator-optimiser") {
@@ -268,55 +259,35 @@ export class WorkflowService {
   }
 
   private async runAgentStep(run: WorkflowRunSnapshot, prompt: string, permissionMode: WorkflowRunInput["permissionMode"], signal: AbortSignal): Promise<{ runId: string; output: string }> {
-    let unlisten: (() => void) | undefined;
-    let childRunId: string | undefined;
-    const completion = new Promise<{ runId: string; output: string }>((resolve, reject) => {
-      unlisten = this.options.runtime.onRunCompleted((result) => {
-        if (result.origin.workflowRunId !== run.id) return;
-        if (childRunId && result.runId !== childRunId) return;
-        if (result.status === "completed") resolve({ runId: result.runId, output: result.assistantText });
-        else reject(new Error(`工作流 Agent 步骤${result.status === "cancelled" ? "已取消" : "失败"}。`));
-      });
+    const workflowDispatchId = newId("workflow-step");
+    let receive!: (result: RunCompletion) => void;
+    const completion = new Promise<RunCompletion>(resolve => { receive = resolve; });
+    const detach = this.options.runtime.onRunCompleted(result => {
+      if (result.sessionId === run.sessionId && result.origin.workflowRunId === run.id
+          && result.origin.workflowDispatchId === workflowDispatchId) receive(result);
     });
-    const sent = await this.options.runtime.send({
-      sessionId: run.sessionId,
-      text: prompt,
-      attachments: [],
-      selectedModel: this.options.runtime.getSession(run.sessionId)?.selectedModel ?? "demo-default",
-      permissionMode,
-      origin: { kind: "user", workflowRunId: run.id },
-    });
-    if (!sent.accepted) throw new Error(sent.reason ?? "工作流 Agent 步骤未接受。");
-    childRunId = sent.runId;
-    const active = this.active.get(run.id);
-    if (sent.runId) active?.childRuns.add(sent.runId);
     try {
-      return await raceAbort(completion, signal, () => sent.runId ? this.options.runtime.cancelRun(sent.runId!) : Promise.resolve(false));
+      const sent = await this.options.runtime.send({
+        sessionId: run.sessionId, text: prompt, attachments: [],
+        selectedModel: this.options.runtime.getSession(run.sessionId)?.selectedModel ?? "demo-default",
+        permissionMode, origin: { kind: "user", workflowRunId: run.id, workflowDispatchId },
+      });
+      if (!sent.accepted) throw new Error(sent.reason ?? "工作流 Agent 步骤未接受。");
+      const result = await raceAbort(completion, signal, async () => {
+        const child = sent.runId ?? this.options.runtime.listRuns(run.sessionId)
+          .find(item => item.origin.workflowDispatchId === workflowDispatchId)?.runId;
+        if (child) await this.options.runtime.cancelRun(child);
+      });
+      if (result.status !== "completed") throw new Error(`工作流 Agent 步骤${result.status === "cancelled" ? "已取消" : "失败"}。`);
+      return { runId: result.runId, output: result.assistantText };
     } finally {
-      unlisten?.();
+      detach();
     }
   }
 
-  private failRun(run: WorkflowRunSnapshot, error: string): WorkflowRunSnapshot {
-    run.status = "failed";
-    run.error = error;
-    run.updatedAt = this.now();
-    void this.persist();
-    return clone(run);
+  private persist(): Promise<void> {
+    return this.writes.run(() => this.options.persistence?.save(cloneJson(this.state)));
   }
-
-  private acquire(signal: AbortSignal): Promise<void> {
-    if (this.active.size <= this.maxConcurrent) return Promise.resolve();
-    return new Promise<void>((resolve, reject) => {
-      const waiter = () => { signal.removeEventListener("abort", abort); resolve(); };
-      const abort = () => { const index = this.waiters.indexOf(waiter); if (index >= 0) this.waiters.splice(index, 1); reject(new Error("工作流等待已取消。")); };
-      signal.addEventListener("abort", abort, { once: true });
-      this.waiters.push(waiter);
-    });
-  }
-
-  private release(): void { this.waiters.shift()?.(); }
-  private async persist(): Promise<void> { await this.options.persistence?.save(clone(this.state)); }
 }
 
 function createRun(definition: WorkflowDefinition, sessionId: string, now: number): WorkflowRunSnapshot {
@@ -362,15 +333,12 @@ function selectRoute(step: import("../../core/workflow-contracts").WorkflowStepD
 
 function estimateTokens(text: string): number { return Math.max(1, Math.ceil([...text].length / 3)); }
 
-function clamp(value: number, min: number, max: number): number { return Math.min(max, Math.max(min, Math.floor(value))); }
 
 async function raceAbort<T>(promise: Promise<T>, signal: AbortSignal, cancel: () => Promise<unknown>): Promise<T> {
   if (signal.aborted) { await cancel(); throw new Error("工作流已取消。"); }
   return new Promise<T>((resolve, reject) => {
-    const abort = () => { void cancel().finally(() => reject(new Error("工作流已取消。"))); };
+    const abort = () => { void cancel().then(() => reject(new Error("工作流已取消。")), reject); };
     signal.addEventListener("abort", abort, { once: true });
     promise.then((value) => { signal.removeEventListener("abort", abort); resolve(value); }, (error) => { signal.removeEventListener("abort", abort); reject(error); });
   });
 }
-
-function clone<T>(value: T): T { return JSON.parse(JSON.stringify(value)) as T; }

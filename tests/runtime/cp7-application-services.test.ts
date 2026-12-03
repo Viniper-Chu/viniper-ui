@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { createHarnessApplication } from "../../src/platform/bootstrap/create-harness-application";
@@ -36,6 +36,42 @@ test("CP7 desktop and CLI consume one application service for archive, settings,
     assert.equal(diagnostic.containsCredentialValues, false);
   } finally {
     await fixture.application.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("desktop shutdown waits for the other owners and closes SQLite after a runtime flush failure", async t => {
+  const parent = join(process.cwd(), "codex", "运行残留");
+  await mkdir(parent, { recursive: true });
+  const root = await mkdtemp(join(parent, "shutdown-owners-"));
+  const bundle = await createHarnessApplication({
+    dataRoot: join(root, "data"), assetsRoot: join(root, "assets"), workingDirectory: root,
+    secretVault: new UnavailableSecretVault(),
+  });
+  const calls: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const terminalDispose = bundle.terminalService.dispose.bind(bundle.terminalService);
+  t.mock.method(bundle.terminalService, "dispose", async () => { await gate; await terminalDispose(); calls.push("terminal"); });
+  t.mock.method(bundle.runtime, "flushPersistence", async () => { calls.push("runtime"); throw new Error("fixture runtime flush"); });
+  const close = bundle.storage.close.bind(bundle.storage);
+  t.mock.method(bundle.storage, "close", async () => { await close(); calls.push("storage"); });
+  try {
+    const stop = bundle.application.dispose();
+    assert.equal(bundle.application.dispose(), stop);
+    let finished = false;
+    const observed = assert.rejects(stop, /fixture runtime flush/).then(() => { finished = true; });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const early = finished;
+    release();
+    await observed;
+    assert.equal(early, false);
+    assert.ok(calls.includes("terminal"));
+    assert.equal(calls.at(-1), "storage");
+    await assert.rejects(bundle.storage.loadMemoryEntries());
+  } finally {
+    release();
+    await close();
     await rm(root, { recursive: true, force: true });
   }
 });

@@ -1,5 +1,6 @@
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { SerialOperations } from "../../core/serial-operations";
+import { errorMessage } from "../../core/runtime-error-contracts";
+import { requireExtensionEndpoint } from "./extension-endpoint";
 import { newId } from "../../core/ids";
 import {
   ExtensionRecord,
@@ -7,12 +8,11 @@ import {
   ExtensionVersionState,
   LoadedSkill,
   McpConnectionState,
-  PersistedExtensionMetadata,
   SkillMetadata,
   StagedExtensionPackage,
 } from "../../core/extension-contracts";
 import { ExtensionPersistence, ExtensionProcessHost, ExtensionProcessResult } from "../../core/ports";
-import { ExtensionPackageManager, ExtensionStageInput } from "./extension-package-manager";
+import type { ExtensionPackageFiles, ExtensionStageInput, PersistedExtensionMetadata } from "../../core/extension-contracts";
 import { JsonSchema } from "../../core/provider-contracts";
 import { ToolExecutionContext, ToolExecutor, ToolRegistry, ToolResult } from "../tools/tool-registry";
 import { ToolRequest } from "../../core/contracts";
@@ -33,9 +33,8 @@ export type ExtensionExecutionResult =
   | { ok: false; error: string; executionCount: number };
 
 export interface ExtensionManagerOptions {
-  dataRoot: string;
   persistence: ExtensionPersistence;
-  packages: ExtensionPackageManager;
+  packages: ExtensionPackageFiles;
   processHost: ExtensionProcessHost;
   mcpConnector?: (endpoint: string) => Promise<unknown>;
   /** Optional host-owned registry used to project connected MCP tools into a run. */
@@ -43,30 +42,30 @@ export interface ExtensionManagerOptions {
   now?: () => number;
 }
 
+type McpConfiguration = Omit<McpConnectionState, "connected">;
+
 /** Canonical CP5 lifecycle for installed extensions and explicit MCP links. */
 export class ExtensionManager {
-  private readonly records = new Map<string, ExtensionRecord>();
-  private readonly staged = new Map<string, StagedExtensionPackage>();
-  private readonly mcpConnections = new Map<string, McpConnectionState>();
+  private installed = installedPackages({});
+  private readonly packageEdits = new SerialOperations();
+  private readonly mcpConnections = new Map<string, McpConfiguration>();
   private readonly mcpTools = new Map<string, Map<string, ConnectedMcpTool>>();
   private readonly mcpSnapshots = new Map<string, LoopbackMcpSnapshot>();
   private readonly mcpOperations = new Map<string, Promise<unknown>>();
   private readonly executionCounts = new Map<string, number>();
-  private enabledSkillsBySession: Record<string, string[]> = {};
   private initialized = false;
 
   constructor(private readonly options: ExtensionManagerOptions) {}
 
   async initialize(): Promise<void> {
     const saved = await this.options.persistence.loadExtensionMetadata();
-    this.enabledSkillsBySession = structuredClone(saved.enabledSkillsBySession ?? {});
-    this.records.clear();
-    for (const record of saved.records ?? []) this.records.set(record.id, normalizeRecord(record));
-    this.staged.clear();
-    for (const packageItem of saved.staged ?? []) this.staged.set(packageItem.stagingId, structuredClone(packageItem));
+    this.installed = installedPackages(saved);
     for (const id of this.mcpTools.keys()) this.unregisterMcpTools(id);
+    this.mcpSnapshots.clear();
     this.mcpConnections.clear();
-    for (const connection of saved.mcpConnections ?? []) this.mcpConnections.set(connection.id, { ...structuredClone(connection), connected: false });
+    for (const {connected: _wasConnected, ...configuration} of saved.mcpConnections ?? []) {
+      this.mcpConnections.set(configuration.id, configuration);
+    }
     this.initialized = true;
   }
 
@@ -75,65 +74,70 @@ export class ExtensionManager {
       skills: [],
       plugins: [],
       unknownCodePolicy: "not-executed",
-      records: [...this.records.values()].map((record) => structuredClone(record)),
-      staged: [...this.staged.values()].map((item) => structuredClone(item)),
-      mcpConnections: [...this.mcpConnections.values()].map((item) => structuredClone(item)),
+      ...this.inventory(),
     };
   }
 
   async stage(input: ExtensionStageInput): Promise<StagedExtensionPackage> {
     this.requireInitialized();
     const staged = await this.options.packages.stage(input);
-    this.staged.set(staged.stagingId, structuredClone(staged));
-    await this.persist();
-    return structuredClone(staged);
+    try {
+      return await this.editPackages(draft => {
+        draft.staged.set(staged.stagingId, staged);
+        return staged;
+      });
+    } catch (error) {
+      await this.options.packages.removeStaged(staged.packagePath);
+      throw error;
+    }
   }
 
   async install(stagingId: string): Promise<ExtensionRecord> {
     this.requireInitialized();
-    const staged = this.staged.get(stagingId);
-    if (!staged) throw new Error("EXTENSION_STAGE_NOT_FOUND");
-    if (this.records.has(staged.manifest.id)) throw new Error("EXTENSION_ALREADY_INSTALLED");
-    const current = toVersionState(staged, this.now());
-    const record: ExtensionRecord = {
-      id: staged.manifest.id,
-      name: staged.manifest.name,
-      kind: staged.manifest.kind,
-      source: staged.source,
-      trust: "untrusted",
-      status: "installed",
-      enabled: false,
-      executable: staged.manifest.kind === "executable-plugin",
-      capabilities: [...staged.manifest.capabilities],
-      current,
-    };
-    this.records.set(record.id, record);
-    this.staged.delete(stagingId);
-    await this.persist();
-    return structuredClone(record);
+    return this.editPackages(draft => {
+      const staged = draft.staged.get(stagingId);
+      if (!staged) throw new Error("EXTENSION_STAGE_NOT_FOUND");
+      if (draft.records.has(staged.manifest.id)) throw new Error("EXTENSION_ALREADY_INSTALLED");
+      const current = toVersionState(staged, this.now());
+      const record: ExtensionRecord = {
+        id: staged.manifest.id,
+        name: staged.manifest.name,
+        kind: staged.manifest.kind,
+        source: staged.source,
+        trust: "untrusted",
+        status: "installed",
+        enabled: false,
+        executable: staged.manifest.kind === "executable-plugin",
+        capabilities: [...staged.manifest.capabilities],
+        current,
+      };
+      draft.records.set(record.id, record);
+      draft.staged.delete(stagingId);
+      return record;
+    });
   }
 
   async trust(id: string, version: string): Promise<boolean> {
-    const record = this.requiredRecord(id);
-    if (!record.current || record.current.version !== version) return false;
-    record.trust = "trusted";
-    record.failure = undefined;
-    if (record.status === "failed") record.status = record.enabled ? "enabled" : "installed";
-    await this.persist();
-    return true;
+    return this.editRecord(id, record => {
+      if (!record.current || record.current.version !== version) return false;
+      record.trust = "trusted";
+      record.failure = undefined;
+      if (record.status === "failed") record.status = record.enabled ? "enabled" : "installed";
+      return true;
+    });
   }
 
   async setEnabled(id: string, enabled: boolean): Promise<boolean> {
-    const record = this.requiredRecord(id);
-    if (enabled && record.trust !== "trusted") return false;
-    record.enabled = enabled;
-    record.status = enabled ? "enabled" : "disabled";
-    await this.persist();
-    return true;
+    return this.editRecord(id, record => {
+      if (enabled && record.trust !== "trusted") return false;
+      record.enabled = enabled;
+      record.status = enabled ? "enabled" : "disabled";
+      return true;
+    });
   }
 
   beginRunSnapshot(): ExtensionRunSnapshot {
-    return Object.fromEntries([...this.records.values()]
+    return Object.fromEntries([...this.installed.records.values()]
       .filter((record) => record.current)
       .map((record) => [record.id, {
         id: record.id,
@@ -146,7 +150,7 @@ export class ExtensionManager {
 
   /** Project trusted executable-plugin manifest tools into the shared registry. */
   syncToolRegistry(registry: ToolRegistry): void {
-    for (const record of this.records.values()) {
+    for (const record of this.installed.records.values()) {
       if (!record.current || record.kind !== "executable-plugin" || record.trust !== "trusted" || !record.enabled) continue;
       for (const toolName of record.current.tools) {
         if (registry.has(toolName)) continue;
@@ -161,7 +165,7 @@ export class ExtensionManager {
    * lifecycle source of truth and are never duplicated into another store.
    */
   listSkillMetadata(): SkillMetadata[] {
-    return [...this.records.values()]
+    return [...this.installed.records.values()]
       .filter((record) => record.kind === "skill"
         && record.trust === "trusted"
         && record.enabled
@@ -171,7 +175,7 @@ export class ExtensionManager {
         name: record.name,
         description: `受管 Skill · ${record.name} · v${record.current!.version}`,
         source: "external-declarative" as const,
-        packagePath: join(record.current!.packagePath, "SKILL.md"),
+        packagePath: this.options.packages.skillPath(record.current!),
       }))
       .sort((left, right) => left.id.localeCompare(right.id, "en"));
   }
@@ -179,7 +183,7 @@ export class ExtensionManager {
   async loadSkill(id: string): Promise<LoadedSkill> {
     const metadata = this.listSkillMetadata().find((skill) => skill.id === id);
     if (!metadata) throw new Error("SKILL_NOT_TRUSTED_OR_ENABLED");
-    return { ...metadata, body: await readFile(metadata.packagePath, "utf8") };
+    return { ...metadata, body: await this.options.packages.readSkill(this.installed.records.get(id)!.current!) };
   }
 
   async execute(
@@ -188,7 +192,7 @@ export class ExtensionManager {
     runSnapshot?: ExtensionRunSnapshot,
     options?: { entryOverride?: string; signal?: AbortSignal },
   ): Promise<ExtensionExecutionResult> {
-    const record = this.records.get(id);
+    const record = this.installed.records.get(id);
     const count = this.executionCounts.get(id) ?? 0;
     if (!record) return { ok: false, error: "EXTENSION_UNKNOWN", executionCount: count };
     const frozen = runSnapshot?.[id];
@@ -206,18 +210,19 @@ export class ExtensionManager {
         ...(options?.signal ? { signal: options.signal } : {}),
       });
     } catch (error) {
-      record.status = "failed";
-      record.failure = error instanceof Error ? error.message : String(error);
-      await this.persist();
-      return { ok: false, error: record.failure, executionCount: count };
+      result = {ok: false, error: errorMessage(error)};
     }
     if (!result.ok) {
-      record.status = "failed";
-      record.failure = result.error;
-      await this.persist();
-      return { ok: false, error: result.error, executionCount: count };
+      const failure = result.error;
+      await this.editRecord(id, current => {
+        if (current.current?.packagePath === version.packagePath) {
+          current.status = "failed";
+          current.failure = failure;
+        }
+      });
+      return {ok: false, error: failure, executionCount: this.executionCounts.get(id) ?? 0};
     }
-    const nextCount = count + 1;
+    const nextCount = (this.executionCounts.get(id) ?? 0) + 1;
     this.executionCounts.set(id, nextCount);
     return { ok: true, value: result.value, executionCount: nextCount };
   }
@@ -229,7 +234,7 @@ export class ExtensionManager {
     runSnapshot?: ExtensionRunSnapshot,
     options?: { entryOverride?: string; signal?: AbortSignal },
   ): Promise<ExtensionExecutionResult> {
-    const record = this.records.get(id);
+    const record = this.installed.records.get(id);
     const frozenTools = runSnapshot?.[id]?.tools;
     const declaredTools = frozenTools ?? record?.current?.tools;
     if (!record || !declaredTools?.includes(toolName)) {
@@ -239,73 +244,71 @@ export class ExtensionManager {
   }
 
   async requestUpdate(id: string, stagingId: string): Promise<boolean> {
-    const record = this.requiredRecord(id);
-    const staged = this.staged.get(stagingId);
-    if (!staged || staged.manifest.id !== id) return false;
-    record.pendingUpdate = {
-      stagingId,
-      version: staged.manifest.version,
-      capabilities: [...staged.manifest.capabilities],
-    };
-    await this.persist();
-    return true;
+    return this.editRecord(id, (record, draft) => {
+      const staged = draft.staged.get(stagingId);
+      if (!staged || staged.manifest.id !== id) return false;
+      record.pendingUpdate = {
+        stagingId,
+        version: staged.manifest.version,
+        capabilities: [...staged.manifest.capabilities],
+      };
+      return true;
+    });
   }
 
   async confirmUpdate(id: string): Promise<boolean> {
-    const record = this.requiredRecord(id);
-    const pending = record.pendingUpdate;
-    const staged = pending ? this.staged.get(pending.stagingId) : undefined;
-    if (!pending || !staged || !record.current) return false;
-    record.previous = record.current;
-    record.current = toVersionState(staged, this.now());
-    record.capabilities = [...staged.manifest.capabilities];
-    record.source = staged.source;
-    record.trust = "untrusted";
-    record.enabled = false;
-    record.status = "installed";
-    record.pendingUpdate = undefined;
-    record.failure = undefined;
-    this.staged.delete(staged.stagingId);
-    await this.persist();
-    return true;
+    return this.editRecord(id, (record, draft) => {
+      const pending = record.pendingUpdate;
+      const staged = pending ? draft.staged.get(pending.stagingId) : undefined;
+      if (!pending || !staged || !record.current) return false;
+      record.previous = record.current;
+      record.current = toVersionState(staged, this.now());
+      record.capabilities = [...staged.manifest.capabilities];
+      record.source = staged.source;
+      record.trust = "untrusted";
+      record.enabled = false;
+      record.status = "installed";
+      record.pendingUpdate = undefined;
+      record.failure = undefined;
+      draft.staged.delete(staged.stagingId);
+      return true;
+    });
   }
 
   async requestRollback(id: string): Promise<boolean> {
-    const record = this.requiredRecord(id);
-    if (!record.previous) return false;
-    record.pendingRollback = true;
-    await this.persist();
-    return true;
+    return this.editRecord(id, record => {
+      if (!record.previous) return false;
+      record.pendingRollback = true;
+      return true;
+    });
   }
 
   async confirmRollback(id: string): Promise<boolean> {
-    const record = this.requiredRecord(id);
-    if (!record.pendingRollback || !record.previous || !record.current) return false;
-    const current = record.current;
-    record.current = record.previous;
-    record.previous = current;
-    record.capabilities = [...record.current.capabilities];
-    record.trust = "untrusted";
-    record.enabled = false;
-    record.status = "installed";
-    record.pendingRollback = undefined;
-    record.failure = undefined;
-    await this.persist();
-    return true;
+    return this.editRecord(id, record => {
+      if (!record.pendingRollback || !record.previous || !record.current) return false;
+      const current = record.current;
+      record.current = record.previous;
+      record.previous = current;
+      record.capabilities = [...record.current.capabilities];
+      record.trust = "untrusted";
+      record.enabled = false;
+      record.status = "installed";
+      record.pendingRollback = undefined;
+      record.failure = undefined;
+      return true;
+    });
   }
 
   async configureMcp(input: { id: string; endpoint: string }): Promise<McpConnectionState> {
-    assertLoopbackEndpoint(input.endpoint);
+    requireExtensionEndpoint(input.endpoint, "MCP_ENDPOINT_INVALID");
     return this.queueMcpOperation(input.id, async () => {
       const existing = this.mcpConnections.get(input.id);
-      if (existing?.configured && existing.endpoint === input.endpoint) return structuredClone(existing);
+      if (existing?.configured && existing.endpoint === input.endpoint) return this.connectionView(existing);
+      const state = {id: input.id, endpoint: input.endpoint, configured: true};
+      await this.persistMcp(state);
       this.unregisterMcpTools(input.id);
-      const state: McpConnectionState = {
-        id: input.id, endpoint: input.endpoint, configured: true, connected: false,
-      };
       this.mcpConnections.set(input.id, state);
-      await this.persist();
-      return structuredClone(state);
+      return this.connectionView(state);
     });
   }
 
@@ -318,21 +321,21 @@ export class ExtensionManager {
     if (!state?.configured) throw new Error("MCP_NOT_CONFIGURED");
     if (!this.options.mcpConnector) throw new Error("MCP_CONNECTOR_UNAVAILABLE");
     const connected = this.mcpSnapshots.get(id);
-    if (state.connected && connected) return connected;
+    if (connected) return connected;
     try {
       this.unregisterMcpTools(id);
       const result = await this.options.mcpConnector(state.endpoint) as LoopbackMcpSnapshot;
+      if (state.lastError !== undefined) {
+        await this.persistMcp({...state, lastError: undefined});
+        state.lastError = undefined;
+      }
       this.registerMcpTools(id, result);
       this.mcpSnapshots.set(id, result);
-      state.connected = true;
-      state.lastError = undefined;
-      await this.persist();
       return result;
     } catch (error) {
       this.unregisterMcpTools(id);
-      state.connected = false;
-      state.lastError = error instanceof Error ? error.message : String(error);
-      await this.persist();
+      state.lastError = errorMessage(error);
+      await this.persistMcp(state);
       throw error;
     }
   }
@@ -342,8 +345,6 @@ export class ExtensionManager {
       const state = this.mcpConnections.get(id);
       if (!state) return false;
       this.unregisterMcpTools(id);
-      state.connected = false;
-      await this.persist();
       return true;
     });
   }
@@ -353,13 +354,12 @@ export class ExtensionManager {
       const state = this.mcpConnections.get(id);
       if (!state?.configured) throw new Error("MCP_NOT_CONFIGURED");
       this.unregisterMcpTools(id);
-      state.connected = false;
       return this.connectMcpNow(id);
     });
   }
 
   async dispose(): Promise<void> {
-    await Promise.allSettled([...this.mcpOperations.values()]);
+    await Promise.allSettled([this.packageEdits.settled(), ...this.mcpOperations.values()]);
     for (const id of this.mcpTools.keys()) this.unregisterMcpTools(id);
     this.mcpSnapshots.clear();
     await this.options.processHost.dispose();
@@ -378,10 +378,26 @@ export class ExtensionManager {
     return result;
   }
 
-  private requiredRecord(id: string): ExtensionRecord {
-    const record = this.records.get(id);
-    if (!record) throw new Error("EXTENSION_NOT_FOUND");
-    return record;
+  private editRecord<T>(id: string, change: (record: ExtensionRecord, draft: PackageInventory) => T): Promise<T> {
+    return this.editPackages(draft => {
+      const record = draft.records.get(id);
+      if (!record) throw new Error("EXTENSION_NOT_FOUND");
+      return change(record, draft);
+    });
+  }
+
+  private editPackages<T>(change: (draft: PackageInventory) => T): Promise<T> {
+    return this.packageEdits.run(async () => {
+      let committed!: PackageInventory;
+      let result!: T;
+      await this.options.persistence.updateExtensionMetadata(current => {
+        committed = installedPackages(current);
+        result = change(committed);
+        return {...current, records: [...committed.records.values()], staged: [...committed.staged.values()]};
+      });
+      this.installed = committed;
+      return structuredClone(result);
+    });
   }
 
   private requireInitialized(): void {
@@ -392,16 +408,25 @@ export class ExtensionManager {
     return this.options.now?.() ?? Date.now();
   }
 
-  private async persist(): Promise<void> {
-    const current = await this.options.persistence.loadExtensionMetadata();
-    const metadata: PersistedExtensionMetadata = {
-      ...current,
-      enabledSkillsBySession: current.enabledSkillsBySession ?? this.enabledSkillsBySession,
-      records: [...this.records.values()].map((record) => structuredClone(record)),
-      staged: [...this.staged.values()].map((item) => structuredClone(item)),
-      mcpConnections: [...this.mcpConnections.values()].map((item) => structuredClone(item)),
+  private inventory() {
+    return {
+      records: [...this.installed.records.values()].map((record) => structuredClone(record)),
+      staged: [...this.installed.staged.values()].map((item) => structuredClone(item)),
+      mcpConnections: [...this.mcpConnections.values()].map(item => this.connectionView(item)),
     };
-    await this.options.persistence.saveExtensionMetadata(metadata);
+  }
+
+  private connectionView(state: McpConfiguration): McpConnectionState {
+    return {...state, connected: this.mcpSnapshots.has(state.id)};
+  }
+
+  private async persistMcp(state: McpConfiguration): Promise<void> {
+    const saved = {...state, connected: false};
+    await this.options.persistence.updateExtensionMetadata(current => {
+      const connections = new Map((current.mcpConnections ?? []).map(item => [item.id, item]));
+      connections.set(saved.id, saved);
+      return {...current, mcpConnections: [...connections.values()]};
+    });
   }
 
   private registerMcpTools(connectionId: string, snapshot: LoopbackMcpSnapshot): void {
@@ -471,7 +496,7 @@ class ConnectedMcpTool implements ToolExecutor {
         isError,
       };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = errorMessage(error);
       return { toolId: request.id, text: message, displayText: message, isError: true };
     }
   }
@@ -499,6 +524,15 @@ function findVersion(record: ExtensionRecord, version: string): ExtensionVersion
   return undefined;
 }
 
+type PackageInventory = ReturnType<typeof installedPackages>;
+
+function installedPackages(metadata: Pick<PersistedExtensionMetadata, "records" | "staged">) {
+  return {
+    records: new Map((metadata.records ?? []).map(record => [record.id, normalizeRecord(record)])),
+    staged: new Map((metadata.staged ?? []).map(item => [item.stagingId, structuredClone(item)])),
+  };
+}
+
 function normalizeRecord(record: ExtensionRecord): ExtensionRecord {
   return {
     ...structuredClone(record),
@@ -508,17 +542,6 @@ function normalizeRecord(record: ExtensionRecord): ExtensionRecord {
   };
 }
 
-function assertLoopbackEndpoint(endpoint: string): void {
-  let url: URL;
-  try {
-    url = new URL(endpoint);
-  } catch {
-    throw new Error("MCP_ENDPOINT_INVALID");
-  }
-  if (!["localhost", "127.0.0.1", "::1"].includes(url.hostname.toLowerCase())) {
-    throw new Error("OUTBOUND_NETWORK_BLOCKED");
-  }
-}
 
 class ManagedExtensionTool implements ToolExecutor {
   readonly readOnly = false;

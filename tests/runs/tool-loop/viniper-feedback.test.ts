@@ -12,7 +12,7 @@ import {
 } from "../../../src/features/runs/tool-loop/agent-tool-loop";
 
 test("review never treats repeated edits as verification", async () => {
-  const fixture = setup([
+  const fixture = await setup([
     [callEvent("write-1", "project.write")],
     [callEvent("write-2", "project.write")],
     [callEvent("write-3", "project.write")],
@@ -26,7 +26,7 @@ test("review never treats repeated edits as verification", async () => {
 });
 
 test("review confirms verification only after a successful post-edit check", async () => {
-  const fixture = setup([
+  const fixture = await setup([
     [callEvent("write", "project.write")],
     [callEvent("read", "project.read")],
     [{ kind: "text.delta", text: "已检查文件。" }],
@@ -36,7 +36,7 @@ test("review confirms verification only after a successful post-edit check", asy
 });
 
 test("review does not complete a failed action when the Provider returns a final explanation", async () => {
-  const fixture = setup([
+  const fixture = await setup([
     [callEvent("failed-write", "project.write")],
     [{ kind: "text.delta", text: "写入失败，需要调整目录。" }],
   ], { writeFails: true });
@@ -46,7 +46,7 @@ test("review does not complete a failed action when the Provider returns a final
 });
 
 test("review allows equivalent polling inputs when their results changed", async () => {
-  const fixture = setup([
+  const fixture = await setup([
     [callEvent("poll-1", "project.read")],
     [callEvent("poll-2", "project.read")],
     [{ kind: "text.delta", text: "后台任务已完成。" }],
@@ -57,14 +57,14 @@ test("review allows equivalent polling inputs when their results changed", async
 });
 
 test("a cancelled run cannot open a Provider stream", async () => {
-  const fixture = setup([[{ kind: "text.delta", text: "must not run" }]]);
+  const fixture = await setup([[{ kind: "text.delta", text: "must not run" }]]);
   fixture.controller.abort();
   await assert.rejects(runAgentToolLoop(fixture.options), /取消/u);
   assert.equal(fixture.provider.requests.length, 0);
 });
 
 test("Provider deltas reach the run while the generator is still waiting for the rest", async () => {
-  const fixture = setup([]);
+  const fixture = await setup([]);
   let release!: () => void;
   let started!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -87,7 +87,7 @@ test("Provider deltas reach the run while the generator is still waiting for the
 });
 
 test("a transport failure after visible text preserves the text without retrying or duplicating it", async () => {
-  const fixture = setup([]);
+  const fixture = await setup([]);
   let attempts = 0;
   fixture.provider.stream = async function* () {
     attempts += 1;
@@ -103,7 +103,7 @@ test("a transport failure after visible text preserves the text without retrying
 });
 
 test("cancellation during retry backoff returns without opening another request", async () => {
-  const fixture = setup([]);
+  const fixture = await setup([]);
   let attempts = 0;
   fixture.provider.stream = async function* () { attempts += 1; throw new ProviderTransportError("server"); };
   const start = performance.now();
@@ -116,7 +116,7 @@ test("cancellation during retry backoff returns without opening another request"
 });
 
 test("cancelling while a tool is announced prevents execution even in full access", async () => {
-  const fixture = setup([]);
+  const fixture = await setup([]);
   fixture.options.request.permissionMode = "full";
   fixture.options.emit = async (type, payload) => {
     fixture.events.push({ type, payload });
@@ -128,7 +128,7 @@ test("cancelling while a tool is announced prevents execution even in full acces
 });
 
 test("a tool cancellation is never returned to the Provider as a successful result", async () => {
-  const fixture = setup([]);
+  const fixture = await setup([]);
   fixture.registry.register({
     name: "project.cancelled",
     description: "Cancelled tool",
@@ -143,7 +143,7 @@ test("a tool cancellation is never returned to the Provider as a successful resu
 });
 
 test("cancelling a resource wait closes the waiting card and tool activity", async () => {
-  const fixture = setup([]);
+  const fixture = await setup([]);
   const coordinator = new ToolResourceCoordinator();
   const claims = [{ key: "project-resource", access: "write" as const }];
   const lease = await coordinator.acquire(claims, new AbortController().signal);
@@ -171,7 +171,7 @@ test("cancelling a resource wait closes the waiting card and tool activity", asy
   } finally { lease.release(); }
 });
 
-function setup(rounds: ProviderEvent[][], flags: { writeFails?: boolean; changingReads?: boolean } = {}) {
+async function setup(rounds: ProviderEvent[][], flags: { writeFails?: boolean; changingReads?: boolean } = {}) {
   const provider = new ScriptedProvider(rounds);
   const registry = new ToolRegistry();
   let writes = 0;
@@ -201,7 +201,7 @@ function setup(rounds: ProviderEvent[][], flags: { writeFails?: boolean; changin
   const events: Array<{ type: string; payload: unknown }> = [];
   const controller = new AbortController();
   const policy = new PermissionPolicy("interactive", () => 100);
-  void policy.setAccess(request.sessionId, "C:/project", "project-run");
+  await policy.setAccess(request.sessionId, "C:/project", "project-run");
   policy.freezeRun(request.sessionId, "feedback-run", "C:/project");
   const options = {
     provider, request, toolRegistry: registry, runId: "feedback-run", projectRoot: "C:/project",

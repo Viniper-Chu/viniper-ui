@@ -1,11 +1,20 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
+import net from "node:net";
+import { acquireDataRootLease, DataRootBusyError } from "../../src/platform/persistence/data-root-lease";
 import { test } from "node:test";
 import { AgentMessage, RuntimeEvent } from "../../src/core/contracts";
 import { ProviderEvent, ProviderHistoryEntry, ProviderRequest } from "../../src/core/provider-contracts";
+import { AgentRuntime } from "../../src/features/runs/agent-runtime";
+import { createSessionSnapshot } from "../../src/features/sessions/session-factory";
+import { ProviderRegistry } from "../../src/features/providers/provider-registry";
+import { TokenLedger } from "../../src/features/telemetry/token-ledger";
+import { ToolRegistry } from "../../src/features/tools/tool-registry";
+import { SQLiteStore } from "../../src/platform/persistence/sqlite-store";
 import { ModelProvider } from "../../src/features/providers/model-provider";
 import { createHarnessApplication } from "../../src/platform/bootstrap/create-harness-application";
+import { openRuntimeConnection } from "../../src/platform/runtime-host/runtime-connection";
 import { createRuntimeClient, startRuntimeOwner } from "../../src/platform/runtime-host/local-runtime-host";
 import { UnavailableSecretVault } from "../../src/platform/security/unavailable-secret-vault";
 import { waitFor } from "../runs/runtime-fixture";
@@ -38,6 +47,101 @@ test("one data root exposes one Runtime owner and a revisioned local IPC client"
     await owner.dispose();
     await bundle.application.dispose();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("failed Runtime subscription and unsubscribe release the actual IPC listener and writer lease", async t => {
+  const root = await freshRoot("cp2-subscription-failure-");
+  const bundle = await createHarnessApplication({dataRoot: root, workingDirectory: process.cwd(), assetsRoot: process.cwd(), secretVault: new UnavailableSecretVault()});
+  const servers: net.Server[] = [];
+  const createServer = net.createServer;
+  t.mock.method(net, "createServer", (...args: Parameters<typeof createServer>) => {
+    const server = createServer(...args);
+    servers.push(server);
+    return server;
+  });
+  try {
+    const options = {dataRoot: root, service: bundle.application, ownerId: "subscription-test"};
+    const hook = t.mock.method(bundle.application, "subscribe", () => { throw new Error("subscribe failed"); });
+    await assert.rejects(startRuntimeOwner(options), /subscribe failed/u);
+    assert.ok(!servers.at(-1)?.listening, "failed startup left its IPC listener open");
+    hook.mock.restore();
+    const unsubscribe = t.mock.method(bundle.application, "subscribe", () => () => { throw new Error("unsubscribe failed"); });
+    const owner = await startRuntimeOwner(options);
+    await assert.rejects(owner.dispose(), /unsubscribe failed/u);
+    assert.ok(!servers.at(-1)?.listening, "failed shutdown left its IPC listener open");
+    unsubscribe.mock.restore();
+    const next = await startRuntimeOwner(options);
+    await Promise.all([next.dispose(), next.dispose()]);
+  } finally {
+    for (const server of servers) {
+      if (server.listening) await new Promise<void>(done => server.close(() => done()));
+    }
+    await bundle.application.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a closing IPC owner holds its writer lease until an admitted mutation finishes", async t => {
+  const root = await freshRoot("cp2-pending-handoff-");
+  const bundle = await createHarnessApplication({dataRoot: root, workingDirectory: process.cwd(), assetsRoot: process.cwd(), secretVault: new UnavailableSecretVault()});
+  const owner = await startRuntimeOwner({dataRoot: root, service: bundle.application, ownerId: "first"});
+  const client = await createRuntimeClient(root);
+  let enter!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const create = bundle.application.createSession.bind(bundle.application);
+  t.mock.method(bundle.application, "createSession", async () => { enter(); await gate; return create(); });
+  const request = client.createSession().catch(() => undefined);
+  try {
+    await entered;
+    const closing = owner.dispose();
+    await request; // The client disconnects before the accepted work finishes.
+    await assert.rejects(async () => {
+      const premature = await acquireDataRootLease(root, "contender");
+      await premature.release();
+    }, DataRootBusyError);
+    release();
+    await closing;
+    const next = await acquireDataRootLease(root, "next");
+    await next.release();
+  } finally {
+    release();
+    await owner.dispose();
+    await client.dispose();
+    await bundle.application.dispose();
+    await rm(root, {recursive: true, force: true});
+  }
+});
+
+test("CLI and desktop connections share the open owner, protect its final flush and hand off the saved session", async t => {
+  const root = await freshRoot("cp2-flush-handoff-");
+  const make = async () => (await createHarnessApplication({dataRoot: root, workingDirectory: process.cwd(),
+    assetsRoot: process.cwd(), secretVault: new UnavailableSecretVault()})).application;
+  const first = await openRuntimeConnection(root, "CLI", make);
+  let flush!: () => void, entered!: () => void;
+  const atFlush = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { flush = resolve; });
+  const dispose = first.application.dispose.bind(first.application);
+  t.mock.method(first.application, "dispose", async () => { entered(); await gate; await dispose(); });
+  try {
+    const peer = await openRuntimeConnection(root, "Desktop", async () => { throw new Error("unexpected second writer"); });
+    await peer.application.createSession();
+    await peer.dispose();
+    const id = first.application.snapshot().activeSessionId;
+    assert.ok(id);
+    const closed = first.dispose();
+    await atFlush;
+    await assert.rejects(openRuntimeConnection(root, "new writer", make), DataRootBusyError);
+    flush();
+    await closed;
+    const next = await openRuntimeConnection(root, "new writer", make);
+    try { assert.equal(next.application.snapshot().activeSessionId, id); }
+    finally { await next.dispose(); }
+  } finally {
+    flush();
+    await first.dispose();
+    await rm(root, {recursive: true, force: true});
   }
 });
 
@@ -254,6 +358,59 @@ test("restart resumes an unknown run once with visible recovering and replay eve
   } finally {
     await first.application.dispose();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("recovering accepted runs shares live capacity and shutdown waits for startup replay", async () => {
+  const root = await freshRoot("cp2-replay-capacity-");
+  const store = new SQLiteStore(root);
+  const provider = new OverlapProvider();
+  const registry = new ProviderRegistry(1);
+  registry.register(provider);
+  const ledger = new TokenLedger(store);
+  const runtime = new AgentRuntime({persistence: store, defaultWorkingDirectory: root, registry,
+    tokenLedger: ledger, toolRegistry: new ToolRegistry(), maxConcurrentRuns: 1, maxPendingRuns: 1});
+  try {
+    await store.initialize();
+    await ledger.initialize();
+    const runs = ["replay-a", "replay-b", "replay-c", "replay-d"];
+    const sessions = runs.map((runId, i) => ({
+      ...createSessionSnapshot(root, 10 + i), selectedProviderId: provider.descriptor.id,
+      selectedModel: provider.descriptor.models[0].id, status: "running" as const, activeRunId: runId, activeRunIds: [runId],
+    }));
+    await store.saveSnapshot({schemaVersion: 3, productVersion: "3.0.1", activeSessionId: sessions[0].id, sessions: [...sessions].reverse()});
+    for (const [i, session] of sessions.entries()) {
+      await store.appendEvent({id: "start-" + i, sessionId: session.id, type: "run.started", timestamp: 10 + i,
+        payload: {runId: runs[i], origin: {kind: "user"}, inputText: "恢复一项已有任务 " + i}});
+    }
+    await runtime.initialize();
+    let flushed = false;
+    const closing = runtime.flushPersistence().then(() => { flushed = true; });
+    await waitFor(() => runtime.listRuns().length === 4 && provider.activeRunIds.size > 0, 5000);
+    const running = () => runtime.listRuns().filter(run => run.status === "running");
+    const queued = () => runtime.listRuns().filter(run => run.status === "queued");
+    assert.equal(running().length, 1);
+    assert.equal(queued().length, 3);
+    assert.equal(running()[0].runId, runs[0]);
+    assert.equal(flushed, false);
+    const cancelled = queued()[0].runId, first = running()[0].runId;
+    assert.equal(await runtime.cancelRun(cancelled), true);
+    assert.equal(await runtime.setMaxConcurrentRuns(2), true);
+    await waitFor(() => provider.activeRunIds.size === 2);
+    assert.equal(await runtime.setMaxConcurrentRuns(1), true);
+    assert.equal(running().length, 2);
+    assert.equal(await runtime.cancelRun(first), true);
+    await waitFor(() => runtime.listRuns().some(run => run.runId === first && run.status === "cancelled"));
+    assert.equal(queued().length, 1);
+    provider.release();
+    await closing;
+    assert.deepEqual(runtime.listRuns().map(run => run.status).sort(), ["cancelled", "cancelled", "completed", "completed"]);
+    assert.ok(!runtime.getSession(sessions[runs.indexOf(cancelled)].id)!.events.some(event => event.type === "run.replaying"));
+  } finally {
+    provider.release();
+    await runtime.flushPersistence();
+    await store.close();
+    await rm(root, {recursive: true, force: true});
   }
 });
 

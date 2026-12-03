@@ -20,9 +20,10 @@ socket.socket.connect = no_network
 sys.path.insert(0, str(Path.cwd() / "resources" / "viniper-ui"))
 import server
 
-usage = server.provider_usage_snapshot({'source':'provider', 'usage':{
+from turn_usage import display_usage, read_turn_usage, reconcile_usage
+usage = display_usage(reconcile_usage(None, read_turn_usage({'source':'provider', 'usage':{
     'input_tokens':200, 'output_tokens':20, 'cache_read_input_tokens':800,
-    'cache_creation_input_tokens':0}})
+    'cache_creation_input_tokens':0}})))
 assert usage['cache_hit_ratio'] == .8 and usage['total_tokens'] == 1020
 from harness_application_port import _runtime_event_to_provider_event
 presentation = {"kind":"terminal-run","executionId":"fixture-output","exitCode":0,"purpose":"test",
@@ -207,6 +208,28 @@ async def main():
     assert port.calls[0]["provider_id"] == "demo" and port.calls[0]["host_secret_value"] == ""
     assert server.safe_session(sid)["last_run_status"] == "completed"
     assert server.safe_session(sid)["messages"][-1]["model"] == "demo-default"
+    # Verify an ordinary math turn through the HTTP coordinator, including the persisted result.
+    import httpx
+    class MathPort:
+        async def stream(self, **request):
+            upper_open = request["user_text"] == "正确端点"
+            spec = {"type":"function_range", "variable":"x", "expr":"x",
+                    "domain":{"lower":0, "upper":1, "upper_open":True},
+                    "range":{"lower":0, "upper":1, "upper_open":upper_open}}
+            content = "函数值域核算。\n```math-check\n" + json.dumps(spec) + "\n```"
+            yield {"type":"provider.event","event":{"type":"text","content":content}}
+
+    server.VINIPER_TRANSPORT = server.HarnessRuntimeTransport(MathPort())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),base_url="http://127.0.0.1:17373") as client:
+        for prompt, expected in [("错误端点","failed"),("正确端点","completed")]:
+            reply = await client.post("/api/runs/" + sid, json={"mode":"viniper","message":prompt})
+            frames = [json.loads(line[6:]) for line in reply.text.splitlines() if line.startswith("data: ")]
+            done, = [frame for frame in frames if frame["type"] == "done"]
+            actual = (await client.get("/api/runs/"+sid)).json()["run"]["status"]
+            saved = server.session_store.load()[sid]
+            assert (saved["last_run_status"],actual,done["status"]) == (expected,)*3, (expected,saved["last_run_status"],actual,done)
+            assert bool(done.get("arithmetic_issue")) == (expected == "failed")
+    await server.agent_run_coordinator().shutdown()
     print("PASS: actual Harness projection retains completed/failed/cancelled file changes, durable tools, and explicit Demo boundary")
 
 asyncio.run(main())

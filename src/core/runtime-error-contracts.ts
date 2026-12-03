@@ -16,11 +16,15 @@ export interface RuntimeErrorEnvelope {
   occurredAt: number;
 }
 
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 export function runtimeErrorEnvelope(
   error: unknown,
   context: Omit<RuntimeErrorEnvelope, "message" | "occurredAt"> & { occurredAt?: number },
 ): RuntimeErrorEnvelope {
-  const message = error instanceof Error ? error.message : String(error);
+  const message = errorMessage(error);
   const causeCode = error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
     ? (error as { code: string }).code
     : undefined;

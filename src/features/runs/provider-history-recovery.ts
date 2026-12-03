@@ -1,3 +1,4 @@
+import { cloneJson } from "../../core/json-snapshot";
 import {
   ProviderHistoryEntry,
   ProviderToolResultItem,
@@ -24,7 +25,7 @@ export interface DanglingToolRecovery {
  */
 export function recoverDanglingToolCalls(history: ProviderHistoryEntry[]): DanglingToolRecovery {
   let changed = false;
-  const normalized = history.map(clone).filter((entry) => {
+  const normalized = history.map(cloneJson).filter((entry) => {
     if (entry.role !== "assistant" || hasRenderableAssistantItem(entry)) return true;
     changed = true;
     return false;
@@ -110,8 +111,4 @@ function recoveredResult(call: { callId: string; name: string }): ProviderToolRe
     content: RECOVERY_RESULT_TEXT,
     isError: true,
   };
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
 }

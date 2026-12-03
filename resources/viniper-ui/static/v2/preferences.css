@@ -120,10 +120,9 @@
   color: var(--ink); background: var(--surface); font-weight: 500;
   box-shadow: var(--inset-highlight), 0 1px 2px color-mix(in srgb, var(--ink) 10%, transparent);
 }
-#reading-preview { margin: 16px 0 0; padding: 16px 20px; border: 1px solid var(--line); border-radius: var(--radius-lg); color: #1D201E; background: #FFFFFF; }
-#reading-preview[data-theme=dark] { color: #F0F1ED; background: #171817; }
+#reading-preview { margin: 16px 0 0; padding: 16px 20px; border: 1px solid var(--line); border-radius: var(--radius-lg); color: var(--ink); background: var(--bg); }
 #reading-preview figcaption { font-size: var(--text-xs); opacity: .7; }
-.preview-answer { font-size: var(--preview-size, 15px); line-height: 1.7; }
+.preview-answer { font-size: var(--chat-size); line-height: 1.7; }
 .preview-answer p { margin: 8px 0 0; }
 
 .preferences .instruction-field { gap: 0; }
@@ -154,3 +153,7 @@
   .theme-choices { gap: 8px; }
   .theme-swatch { height: 60px; }
 }
+
+.edit-conflict { margin-top: 16px; }
+.edit-conflict pre { max-height: 12em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; user-select: text; }
+.edit-conflict > div { display: flex; flex-wrap: wrap; gap: 8px; }

@@ -36,3 +36,69 @@ test("estimated usage is reconciled in place, survives restart, and stays isolat
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("usage summaries keep legacy session IDs distinct across engines", async () => {
+  const ledger = new TokenLedger({loadUsage: async () => [], appendUsage: async () => {}}, () => 1);
+  await ledger.initialize();
+  await ledger.start("viniper", "shared-run", "shared-session", "123");
+  await ledger.start("claude-code", "shared-run", "shared-session", "123456789");
+  await ledger.finishUnreconciled("claude-code", "shared-run");
+  const snapshot = ledger.snapshot();
+  assert.deepEqual(snapshot.engines.map(engine => engine.sessions.map(session =>
+    [session.sessionId, session.latestRun?.status, session.cumulative.input])),
+    [[["shared-session", "estimating", 1]], [["shared-session", "unreconciled", 3]]]);
+  assert.equal(snapshot.appCumulative.input, 4);
+});
+
+test("streaming estimates notify the desktop without materializing all session totals", async t => {
+  const ledger = new TokenLedger({loadUsage: async () => [], appendUsage: async () => {}});
+  const summaries = t.mock.method(ledger, "snapshot");
+  let signals = 0;
+  const unsubscribe = ledger.onChange(() => { signals++; });
+  await ledger.start("viniper", "r", "s", "示例");
+  ledger.estimateOutput("viniper", "r", "输出");
+  unsubscribe();
+  assert.equal(signals, 3);
+  assert.equal(summaries.mock.callCount(), 0);
+  assert.equal(ledger.getRun("viniper", "r")?.usage.output, 1);
+});
+
+test("recovery checkpoints the latest provider receipt without erasing a newer queued write", async () => {
+  const persisted: import("../../src/core/telemetry-contracts").RunUsageSnapshot[] = [];
+  let reject = true;
+  const ledger = new TokenLedger({ loadUsage: async () => [], appendUsage: async record => {
+    if (reject) throw new Error("store temporarily full");
+    persisted.push(structuredClone(record));
+  }});
+  await ledger.start("viniper", "a", "s", "one");
+  const measured = { input: 8, output: 3, total: 11, cacheHitInput: 2, cacheMissInput: 6,
+    cacheWriteInput: 0, reasoning: 0, toolUse: 0, source: "provider" as const };
+  await ledger.reconcile("viniper", "a", measured);
+  assert.equal(ledger.getRun("viniper", "a")?.status, "reconciled");
+  assert.equal(ledger.snapshot().pendingWrites, 1);
+  assert.equal(await ledger.flush(), false);
+  reject = false;
+  await ledger.start("viniper", "b", "t", "other");
+  assert.equal(await ledger.flush(), true);
+  assert.equal(ledger.snapshot().pendingWrites, undefined);
+  assert.deepEqual(persisted.map(r => [r.runId, r.status]), [["b", "estimating"], ["a", "reconciled"]]);
+});
+
+test("a delayed initial checkpoint cannot acknowledge a newer final receipt", async () => {
+  let entered!: () => void;
+  let release!: () => void;
+  const writing = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const states: string[] = [];
+  const ledger = new TokenLedger({ loadUsage: async () => [], appendUsage: async record => {
+    if (record.status === "estimating") { entered(); await gate; }
+    states.push(record.status);
+  }});
+  const starting = ledger.start("viniper", "a", "s", "one");
+  await writing;
+  const ending = ledger.finishUnreconciled("viniper", "a");
+  release();
+  await Promise.all([starting, ending]);
+  assert.deepEqual(states, ["estimating", "unreconciled"]);
+  assert.equal(ledger.snapshot().pendingWrites, undefined);
+});

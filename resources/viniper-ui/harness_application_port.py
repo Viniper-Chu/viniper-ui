@@ -9,6 +9,7 @@ the Python host does not silently create a new conversation.
 from __future__ import annotations
 
 import asyncio
+import base64
 import copy
 import json
 import os
@@ -18,6 +19,7 @@ import sys
 import uuid
 from collections import deque
 from collections.abc import AsyncIterable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -28,6 +30,45 @@ _LOOPBACK_NO_PROXY = ("localhost", "127.0.0.1", "::1")
 # The model is aborted immediately; its terminal acknowledgement also includes
 # tool cleanup and the durable run ledger, which can exceed five seconds.
 _RUN_STOP_TIMEOUT_SECONDS = 30.0
+
+
+def harness_storage_parent(application_dir: Path | None = None, legacy_dir: Path | None = None) -> Path:
+    """Resolve the host's storage parent, keeping existing standalone installations readable."""
+    for name in ("VINIPER_HARNESS_DATA_ROOT", "VINIPER_UI_DATA_DIR"):
+        configured = os.environ.get(name, "").strip()
+        if configured:
+            return Path(configured).expanduser().resolve()
+    legacy_dir = legacy_dir or Path(__file__).with_name("data")
+    if application_dir is None:
+        return legacy_dir.resolve()
+    previous = legacy_dir / "harness-runtime"
+    if previous.is_dir() and any(previous.iterdir()):
+        return legacy_dir.resolve()
+    return application_dir.expanduser().resolve()
+
+
+def _directory_generation(path: Path) -> tuple[int, int] | None:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+async def _checkout_runtime_replaced(directory: Path, previous: tuple[int, int] | None) -> bool:
+    """A source build publishes complete directories. Only retry after observing a new one."""
+    checkout = directory.parent.parent.parent
+    deadline = asyncio.get_running_loop().time() + 5
+    while True:
+        current = _directory_generation(directory)
+        if current is not None:
+            return current != previous
+        # A clean, unbuilt checkout has neither public build output.
+        if previous is None and not (checkout / "dist").is_dir():
+            return False
+        if asyncio.get_running_loop().time() >= deadline:
+            return False
+        await asyncio.sleep(0.05)
 
 
 def _merge_no_proxy_values(*values: object) -> str:
@@ -223,7 +264,7 @@ def _runtime_event_to_provider_event(event: dict[str, Any]) -> dict[str, Any] | 
         label = "正在检查图片 · 已生成" if payload.get("phase") == "image-output" else "正在准备操作内容 · 已接收"
         return {"type": "working_status", "phase": "image" if payload.get("phase") == "image-output" else "tool-input", "content": f"{label} {count:,} 字符"}
     if event_type == "context.budget":
-        return {"type": "context_budget", "input_tokens": payload.get("inputCount", 0),
+        return {"type": "context_budget", "input_tokens": payload.get("inputCount"),
                 "context_tokens": payload.get("windowSize", 0), "output_reserved": payload.get("outputReserved", 0)}
     if event_type == "context.compacted":
         return {"type": "context_compacted", "run_id": run_id,
@@ -448,17 +489,43 @@ def _is_permission_resolution(payload: dict[str, Any]) -> bool:
     return bool(payload.get("callId") or payload.get("toolName") or payload.get("permission") is True)
 
 
+@dataclass
+class _ControlRequest:
+    owner: asyncio.subprocess.Process
+    reply: asyncio.Future
+    body: bytearray = field(default_factory=bytearray)
+
+    def receive(self, message: dict) -> None:
+        if self.reply.done():
+            return
+        if message["type"] == "control.response":
+            self.reply.set_result(message)
+            return
+        try:
+            if message["offset"] != len(self.body):
+                raise ValueError("out-of-order chunk")
+            self.body.extend(base64.b64decode(message["content"], validate=True))
+            if not message["final"]:
+                return
+            restored = json.loads(self.body)
+            if (not isinstance(restored, dict) or restored.get("type") != "control.response"
+                    or restored.get("request_id") != message.get("request_id")):
+                raise ValueError("unexpected reply identity")
+            self.reply.set_result(restored)
+        except (KeyError, TypeError, ValueError, RecursionError):
+            self.reply.set_exception(RuntimeError("Harness 分段控制回执无效。"))
+
+
 class HarnessApplicationPort:
     """Stable host boundary for the copied Harness AgentRuntime."""
 
     contract_id = "harness-application-port.v2"
 
-    def __init__(self, runtime_script: Path | None = None, runtime_data_root: Path | None = None) -> None:
+    def __init__(self, runtime_script: Path | None = None, runtime_data_root: Path | None = None,
+                 *, project_private_roots: tuple[Path, ...] = ()) -> None:
+        self._project_private_roots = tuple(str(root.resolve()) for root in project_private_roots)
         self.runtime_script = (runtime_script or Path(__file__).with_name("harness_runtime_bridge.js")).resolve()
-        configured_root = runtime_data_root or Path(
-            os.environ.get("VINIPER_HARNESS_DATA_ROOT", "")
-            or Path(os.environ.get("VINIPER_UI_DATA_DIR", Path(__file__).with_name("data"))).as_posix()
-        )
+        configured_root = runtime_data_root or harness_storage_parent()
         self.runtime_data_root = Path(configured_root).expanduser().resolve() / "harness-runtime"
         self._bridge_process: asyncio.subprocess.Process | None = None
         self._bridge_reader_task: asyncio.Task[None] | None = None
@@ -468,8 +535,7 @@ class HarnessApplicationPort:
         self._bridge_lock = asyncio.Lock()
         self._control_lock = asyncio.Lock()
         self._control_operation_lock = asyncio.Lock()
-        self._control_waiters: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        self._control_owners: dict[str, asyncio.subprocess.Process] = {}
+        self._control_waiters: dict[str, _ControlRequest] = {}
         self._active_runs: dict[str, asyncio.subprocess.Process] = {}
         self._run_stopped: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._stderr_tail: deque[str] = deque(maxlen=100)
@@ -533,6 +599,7 @@ class HarnessApplicationPort:
 
     def _environment(self) -> dict[str, str]:
         env = self._child_environment()
+        env["VINIPER_HARNESS_PROJECT_PRIVATE_ROOTS"] = json.dumps(self._project_private_roots)
         env["VINIPER_HARNESS_PYTHON"] = sys.executable
         env["VINIPER_HARNESS_DATA_ROOT"] = str(self.runtime_data_root)
         # The copied Harness package owns plugins/ and skills/ below the
@@ -557,11 +624,11 @@ class HarnessApplicationPort:
                 except json.JSONDecodeError:
                     continue
                 if isinstance(message, dict):
-                    if message.get("type") == "control.response":
+                    if message.get("type") in {"control.response", "control.chunk"}:
                         request_id = str(message.get("request_id") or "")
-                        waiter = self._control_waiters.get(request_id)
-                        if waiter is not None and not waiter.done() and self._control_owners.get(request_id) is process:
-                            waiter.set_result(message)
+                        request = self._control_waiters.get(request_id)
+                        if request is not None and request.owner is process:
+                            request.receive(message)
                         # A late reply to a timed-out request is not a startup
                         # envelope and must not poison the next bridge launch.
                         continue
@@ -581,11 +648,11 @@ class HarnessApplicationPort:
             # as EOF; never leave an unobserved reader task exception.
             pass
         finally:
-            failure = {"type": "bridge.failed", "message": "Harness bridge output closed; the owned request stopped."}
+            failure = {"type": "bridge.failed", "code": "bridge_closed", "message": "Harness bridge output closed; the owned request stopped."}
             owned_queue.put_nowait(failure)
-            for request_id, waiter in tuple(self._control_waiters.items()):
-                if self._control_owners.get(request_id) is process and not waiter.done():
-                    waiter.set_exception(RuntimeError(failure["message"]))
+            for request in tuple(self._control_waiters.values()):
+                if request.owner is process and not request.reply.done():
+                    request.reply.set_exception(RuntimeError(failure["message"]))
             for session_id, queue in tuple(self._run_queues.items()):
                 if self._active_runs.get(session_id) is process:
                     stopped = self._run_stopped.get(session_id)
@@ -618,31 +685,44 @@ class HarnessApplicationPort:
             if not self.runtime_script.is_file():
                 raise RuntimeError(f"Harness AgentRuntime bridge missing: {self.runtime_script}")
             self.runtime_data_root.mkdir(parents=True, exist_ok=True)
-            process = await asyncio.create_subprocess_exec(
-                node,
-                str(self.runtime_script),
-                cwd=str(self.runtime_script.parent),
-                env=self._environment(),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                # Capability snapshots are host-owned JSON projections.  A
-                # long-lived install can legitimately exceed asyncio's
-                # 64-KiB readline limit; keep the stream framing intact
-                # without falling back to renderer-side state or truncation.
-                limit=8 * 1024 * 1024,
-            )
-            self._bridge_process = process
-            self._bridge_queue = asyncio.Queue()
-            self._bridge_reader_task = asyncio.create_task(self._read_stdout(process, self._bridge_queue))
-            self._bridge_stderr_task = asyncio.create_task(self._drain_stderr(process))
-            try:
-                ready = await asyncio.wait_for(self._bridge_queue.get(), timeout=30.0)
-                if ready.get("type") != "bridge.ready":
-                    raise RuntimeError(str(ready.get("message") or "Harness bridge failed to initialize"))
-            except BaseException:
+            directory = self.runtime_script.parent / "harness-runtime"
+            checkout = directory.parent.parent.parent
+            source_bridge = (self.runtime_script == checkout / "resources/viniper-ui/harness_runtime_bridge.js"
+                             and (checkout / "scripts/build.mjs").is_file())
+            generation = _directory_generation(directory) if source_bridge else None
+            for attempt in range(2):
+                ready = await self._start_bridge(node)
+                if ready.get("type") == "bridge.ready":
+                    return
                 await self._terminate_bridge()
-                raise
+                if (attempt or not source_bridge or ready.get("code") != "bridge_closed"
+                        or not await _checkout_runtime_replaced(directory, generation)):
+                    raise RuntimeError(str(ready.get("message") or "Harness bridge failed to initialize"))
+
+    async def _start_bridge(self, node: str) -> dict[str, Any]:
+        process = await asyncio.create_subprocess_exec(
+            node,
+            str(self.runtime_script),
+            cwd=str(self.runtime_script.parent),
+            env=self._environment(),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            # Capability snapshots are host-owned JSON projections.  A
+            # long-lived install can legitimately exceed asyncio's
+            # 64-KiB readline limit; keep the stream framing intact
+            # without falling back to renderer-side state or truncation.
+            limit=8 * 1024 * 1024,
+        )
+        self._bridge_process = process
+        self._bridge_queue = asyncio.Queue()
+        self._bridge_reader_task = asyncio.create_task(self._read_stdout(process, self._bridge_queue))
+        self._bridge_stderr_task = asyncio.create_task(self._drain_stderr(process))
+        try:
+            return await asyncio.wait_for(self._bridge_queue.get(), timeout=30.0)
+        except BaseException:
+            await self._terminate_bridge()
+            raise
 
     async def _send(self, message: dict[str, Any]) -> None:
         process = self._bridge_process
@@ -682,11 +762,13 @@ class HarnessApplicationPort:
         """Invoke a non-renderer Harness Application Port operation."""
         concurrent_controls = {
             "turn.workspace-policy", "run.steer", "goals.load", "goals.save", "plugins.snapshot",
-            "scheduler.defer", "scheduler.update", "scheduler.snapshot", "scheduler.create", "scheduler.claim", "scheduler.record", "scheduler.delete", "scheduler.toggle",
-            "permission.resolve", "collaboration.snapshot", "collaboration.send",
-            "collaboration.delegate", "collaboration.wait", "collaboration.cancel-wait",
-            "collaboration.mark-read", "subagent.spawn", "subagent.cancel",
-            "subagents.snapshot", "capabilities.snapshot", "sessions.ensure", "sessions.snapshot", "sessions.delete", "harness.snapshot", "permissions.snapshot",
+            "scheduler.prepare", "scheduler.create", "scheduler.delete", "scheduler.toggle",
+            "scheduler.defer", "scheduler.update", "scheduler.snapshot", "scheduler.claim", "scheduler.record",
+            "permission.resolve", "collaboration.snapshot", "collaboration.delegate", "collaboration.wait",
+            "diagnostics.export", "capabilities.snapshot",
+            "sessions.ensure", "sessions.snapshot", "sessions.delete",
+            "sessions.prepare-delete", "sessions.abort-delete", "sessions.commit-delete",
+            "harness.snapshot", "permissions.snapshot",
         }
         if operation not in concurrent_controls and any(self.active_run(session_id) for session_id in tuple(self._active_runs)):
             raise RuntimeError("Harness control operations are unavailable while a run owns the Application Port")
@@ -702,19 +784,18 @@ class HarnessApplicationPort:
         request_id = str(uuid.uuid4())
         loop = asyncio.get_running_loop()
         waiter: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._control_waiters[request_id] = waiter
-        self._control_owners[request_id] = self._bridge_process
+        request = _ControlRequest(self._bridge_process, waiter)
+        self._control_waiters[request_id] = request
         try:
             # Serialize writes only. Waiting for a collaboration result must
             # leave the channel free for its matching permission/cancel reply.
             async with self._control_lock:
-                if self._bridge_process is not self._control_owners[request_id]:
+                if self._bridge_process is not request.owner:
                     raise RuntimeError("Harness bridge changed before the control request was sent")
-                await self._send({"op": str(operation), "request_id": request_id, **payload})
+                await self._send({**payload, "op": str(operation), "request_id": request_id, "response_chunks": True})
             message = await asyncio.wait_for(waiter, timeout=20.0)
         finally:
             self._control_waiters.pop(request_id, None)
-            self._control_owners.pop(request_id, None)
             if not waiter.done():
                 waiter.cancel()
             elif not waiter.cancelled():
@@ -724,13 +805,30 @@ class HarnessApplicationPort:
         data = message.get("data")
         return data if isinstance(data, dict) else {}
 
-    async def session_snapshot(self) -> dict[str, Any]:
-        """Return the redacted session projection owned by Harness Runtime."""
-        return await self.control("sessions.snapshot")
+    async def session_snapshot(self, *, metadata_only: bool = False, session_ids: list[str] | None = None) -> dict[str, Any]:
+        """Return redacted session headers or the selected retired conversations."""
+        options = {"metadata_only": True} if metadata_only else {}
+        if session_ids is not None:
+            options["session_ids"] = session_ids
+        return await self.control("sessions.snapshot", **options)
 
-    async def delete_session(self, native_session_id: str) -> dict[str, Any]:
-        """Delete a Shell-owned Harness session and its durable native mapping."""
-        return await self.control("sessions.delete", native_session_id=str(native_session_id))
+    async def prepare_session_deletion(self, native_session_id: str, ticket: str) -> dict[str, str]:
+        reply = await self.control("sessions.prepare-delete", native_session_id=str(native_session_id), deletion_id=ticket)
+        if reply.get("ticket") != ticket or not isinstance(reply.get("owner"), str):
+            raise RuntimeError("Harness 未确认删除归属。")
+        return {"ticket":ticket, "owner":reply["owner"]}
+
+    async def abort_session_deletion(self, native_session_id: str, ticket: str) -> None:
+        await self.control("sessions.abort-delete", native_session_id=str(native_session_id), deletion_id=ticket)
+
+    async def delete_session(self, native_session_id: str, receipt: dict[str, str] | None = None) -> dict[str, Any]:
+        if receipt is None:
+            return await self.control("sessions.delete", native_session_id=str(native_session_id))
+        reply = await self.control("sessions.commit-delete", native_session_id=str(native_session_id),
+                                   deletion_id=receipt["ticket"], expected_owner=receipt["owner"])
+        if reply.get("native_session_id") != str(native_session_id) or reply.get("receipt") != receipt:
+            raise RuntimeError("Harness 未确认原会话的删除回执。")
+        return reply
 
     async def cleanup_session_artifacts(self, native_session_id: str, run_ids: list[str] | None = None) -> dict[str, Any]:
         """Remove run-owned workspace/artifact/memory rows through the Harness owner."""
@@ -825,12 +923,12 @@ class HarnessApplicationPort:
         if host_secret_value:
             request["host_secret_value"] = str(host_secret_value)
         loop = asyncio.get_running_loop()
+        dedicated_usage = False
         terminal_timeout_seconds = _terminal_timeout_seconds()
         current_timeout_seconds = terminal_timeout_seconds
         waiting_first_response = False
         idle_deadline = loop.time() + terminal_timeout_seconds
         pending_user_inputs: dict[str, dict[str, Any]] = {}
-        completed = False
         cancel_sent = False
         stop_waited = False
         submitted = False
@@ -844,6 +942,8 @@ class HarnessApplicationPort:
 
         async def cancel_owned_run() -> None:
             nonlocal cancel_sent, stop_waited
+            if stopped.done():
+                return
             if not cancel_sent and owned_process is not None and self._active_runs.get(sid) is owned_process:
                 cancel_sent = True
                 await self._cancel_owned_process(owned_process, sid)
@@ -917,6 +1017,9 @@ class HarnessApplicationPort:
                 if message_type == "runtime.event" and isinstance(message.get("event"), dict):
                     _track_pending_user_input(pending_user_inputs, runtime_event)
                     yield {"type": "runtime.event", "event": runtime_event}
+                    if dedicated_usage and runtime_event.get("type") == "turn.usage.updated":
+                        # Keep the raw diagnostic event. The bridge sends its complete usage receipt separately.
+                        continue
                     projected = _runtime_event_to_provider_event(runtime_event)
                     if projected is not None:
                         if runtime_event.get("type") == "tool.requested":
@@ -952,6 +1055,8 @@ class HarnessApplicationPort:
                         yield {"type": "provider.event", "event": projected}
                     continue
                 if message_type in {"runtime.started", "runtime.completed"}:
+                    if message_type == "runtime.started":
+                        dedicated_usage = message.get("usage_channel") == "runtime.usage"
                     finalization_deadline = None
                     completed = message_type == "runtime.completed"
                     if completed and not stopped.done():
@@ -981,7 +1086,7 @@ class HarnessApplicationPort:
             raise
         finally:
             try:
-                if not completed and owned_process is not None and self._active_runs.get(sid) is owned_process:
+                if not stopped.done():
                     await cancel_owned_run()
             finally:
                 if stopped.done() or not submitted or owned_process is None or owned_process.returncode is not None:

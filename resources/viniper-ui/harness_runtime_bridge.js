@@ -6,16 +6,24 @@
 const fsp = require("node:fs/promises");
 const path = require("node:path");
 const readline = require("node:readline");
+const { once } = require("node:events");
 
+const { acquireDataRootLease } = require("./harness-runtime/dist/src/platform/persistence/data-root-lease.js");
+const { ScheduleEditConflict, scheduleSubmissionId } = require("./harness-runtime/dist/src/features/scheduler/scheduler-service.js");
+const { SerialOperations } = require("./harness-runtime/dist/src/core/serial-operations.js");
+const scheduleAdmissions = new SerialOperations();
+const { NativeSessionBindings } = require("./harness-runtime/dist/src/platform/runtime-host/native-session-bindings.js");
+const { NativeSessionDirectory } = require("./harness-runtime/dist/src/platform/runtime-host/native-session-directory.js");
+const { PendingOperations } = require("./harness-runtime/dist/src/platform/runtime-host/pending-operations.js");
 const { createHarnessApplication } = require("./harness-runtime/dist/src/platform/bootstrap/create-harness-application.js");
 const { PROVIDER_PROFILES } = require("./harness-runtime/dist/src/features/providers/profiles/index.js");
 const { isConversationOnlyTurn } = require("./harness-runtime/dist/src/features/runs/current-turn-tools.js");
-const { loadLocalAgentPolicy } = require("./harness-runtime/dist/src/features/local-models/local-agent-policy.js");
+const { loadLocalAgentPolicy } = require("./harness-runtime/dist/src/platform/runtime-host/local-deployment.js");
 const {
   normalizeRawAnthropicEndpoint,
   normalizeProviderModel,
 } = require("./harness_provider_boundary.js");
-const { projectLatestRunUsage, usageProjectionSignature } = require("./harness_usage_projection.js");
+const { projectRunUsage, usageProjectionSignature } = require("./harness_usage_projection.js");
 
 const runtimeRoot = path.resolve(process.env.VINIPER_HARNESS_DATA_ROOT || path.join(__dirname, "data", "harness-runtime"));
 // Built-in plugins/skills live beside this bridge under harness-runtime.  The
@@ -37,8 +45,24 @@ const reviewProviderLimit = (() => {
   }
   return parsed;
 })();
-const mappingPath = path.join(runtimeRoot, "native-session-map.json");
+const bindings = new NativeSessionBindings(runtimeRoot);
 const writeLine = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
+
+async function writeControlReply(command, reply) {
+  const json = JSON.stringify(reply);
+  const chunkSize = 384 * 1024;
+  if (command.response_chunks !== true || Buffer.byteLength(json) <= chunkSize) {
+    process.stdout.write(json + "\n");
+    return;
+  }
+  const bytes = Buffer.from(json);
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const end = Math.min(offset + chunkSize, bytes.length);
+    const writable = writeLine({type:"control.chunk", request_id:reply.request_id, offset,
+      final:end === bytes.length, content:bytes.toString("base64", offset, end)});
+    if (!writable) await once(process.stdout, "drain");
+  }
+}
 
 class HostSecretVault {
   constructor() { this.values = new Map(); }
@@ -46,6 +70,7 @@ class HostSecretVault {
   async setSecret(id, value) {
     const normalized = String(value || "");
     if (!normalized) throw new Error("empty host secret");
+    if (this.values.get(String(id)) === normalized) return "unchanged";
     this.values.set(String(id), normalized);
   }
   async readSecret(id) { return this.values.get(String(id)) || null; }
@@ -58,12 +83,8 @@ let runtime;
 let services;
 let application;
 const activeRuns = new Map();
-let sessionMap = { version: 1, sessions: {} };
-let sessionMapWriteBarrier = Promise.resolve();
+let directory;
 
-function nativeIdForHarness(id) {
-  return Object.entries(sessionMap.sessions).find(([,v]) => v.harnessSessionId === id)?.[0] || "";
-}
 
 function knownSecrets(value) {
   const normalized = String(value || "");
@@ -93,30 +114,6 @@ function sanitize(value, secrets = []) {
   return result;
 }
 
-async function loadSessionMap() {
-  try {
-    const raw = JSON.parse(await fsp.readFile(mappingPath, "utf8"));
-    if (raw && typeof raw === "object" && raw.sessions && typeof raw.sessions === "object") {
-      sessionMap = { version: 1, sessions: raw.sessions };
-    }
-  } catch {
-    sessionMap = { version: 1, sessions: {} };
-  }
-}
-
-async function saveSessionMap() {
-  const snapshot = JSON.stringify(sessionMap, null, 2);
-  const commit = async () => {
-    await fsp.mkdir(runtimeRoot, { recursive: true });
-    const temporary = `${mappingPath}.tmp`;
-    await fsp.writeFile(temporary, snapshot, "utf8");
-    await fsp.rename(temporary, mappingPath);
-  };
-  const pending = sessionMapWriteBarrier.then(commit, commit);
-  sessionMapWriteBarrier = pending.catch(() => undefined);
-  await pending;
-}
-
 function profileFor(providerId) {
   const normalized = String(providerId || "").trim().toLowerCase();
   if (normalized.startsWith("service:") || normalized === "deepseek") {
@@ -133,14 +130,13 @@ function requestedModel(request, profileId) {
   return "demo-default";
 }
 
-async function configureProviderMetadata(request) {
+async function configureProvider(request) {
   const fixtureEnabled = process.env.VINIPER_DEMO_FIXTURE === "pending-tool";
   const requestedProvider = String(request.provider_id || "").trim().toLowerCase();
   if (fixtureEnabled || requestedProvider === "demo") {
-    return { providerId: "demo", model: "demo-default", endpoint: "" };
+    return { providerId: "demo", model: "demo-default", endpoint: "", secret: "" };
   }
 
-  const settings = application.services.providerSettings;
   const baseUrl = String(request.base_url || "").trim();
   const localPolicy = loadLocalAgentPolicy(baseUrl);
   const requestedProfile = profileFor(requestedProvider);
@@ -156,70 +152,57 @@ async function configureProviderMetadata(request) {
   const endpoint = localPolicy ? `${localPolicy.endpoint}/chat/completions` : profileId === "anthropic"
     ? normalizeRawAnthropicEndpoint(baseUrl)
     : baseUrl;
-  if (endpoint) await settings.setEndpoint(profileId, endpoint);
   const model = requestedModel(request, profileId);
-  await settings.setManualModel(profileId, model);
-  if (localPolicy?.model === model) {
-    await settings.setEnabledCapabilities(profileId, { stream: true, tools: true, reasoning: true, usage: true, cache: false });
-  }
-  return { providerId: profileId, model, endpoint };
+  const secret = String(request.host_secret_value || "");
+  const prepared = await application.prepareHostRoute(profileId, model, {
+    ...(endpoint ? { endpoint } : {}),
+    ...(localPolicy?.model === model ? { capabilities: { stream: true, tools: true, reasoning: true, usage: true, cache: false } } : {}),
+  }, secret);
+  return { providerId: profileId, model, endpoint, secret, prepared };
 }
 
-async function configureProvider(request) {
-  const provider = await configureProviderMetadata(request);
-
-  // The value arrives only on the host-to-bridge control channel. It is never
-  // placed in renderer payloads, process arguments, stdout, or reports.
-  const secret = String(request.host_secret_value || "");
-  if (secret && provider.providerId !== "demo") {
-    await application.services.providerSettings.saveSecret(provider.providerId, "api-key", secret);
-  }
-  return { ...provider, secret };
+async function unavailableProjectReason(workdir) {
+  const info = await fsp.stat(String(workdir || "")).catch(() => null);
+  return info?.isDirectory() ? "" : "项目目录不存在或不可访问，请重新选择目录；历史会话仍保留。";
 }
 
 async function ensureCollaborationSessions(rows) {
   const ensured = [];
   for (const row of rows) {
     const nativeId = String(row?.native_session_id || row?.session_id || "");
-    const mapped = sessionMap.sessions[nativeId];
-    // A read-side projection must not reconfigure a running/persisted owner.
-    // Provider, workspace and permission changes belong to run preparation.
-    let session = mapped?.harnessSessionId ? runtime.getSession(mapped.harnessSessionId) : null;
-    if (!session) {
-      const workdir = String(row?.workdir || "");
-      const directory = await fsp.stat(workdir).catch(() => null);
-      if (!directory?.isDirectory()) {
-        ensured.push({ native_session_id: nativeId, state: "unavailable", reason: "项目目录不存在或不可访问，请重新选择目录；历史会话仍保留。" });
-        continue;
-      }
-      const provider = await configureProvider(row || {});
-      session = await ensureSession(row || {}, provider, { setActive: false });
-    }
-    ensured.push({ native_session_id: nativeId, harness_session_id: session.id });
+    const result = await bindings.edit(nativeId, async () => {
+      // Catalog reads keep the provider and permissions of an already mapped session.
+      await runtime.confirmSessionDirectory();
+      const session = directory.route(nativeId);
+      if (session) return { native_session_id: nativeId, harness_session_id: session.id };
+      const reason = await unavailableProjectReason(row?.workdir);
+      if (reason) return { native_session_id:nativeId, state:"unavailable", reason };
+      const provider = await configureProvider(row);
+      const created = await configureMappedSession(nativeId, row, provider, false);
+      return { native_session_id: nativeId, harness_session_id: created.id };
+    });
+    ensured.push(result);
   }
   return ensured;
 }
 
-async function ensureSession(request, provider, { setActive = true } = {}) {
-  const nativeId = String(request.native_session_id || request.session_id || "");
-  if (!nativeId) throw new Error("native session id is required");
-  const existing = sessionMap.sessions[nativeId];
-  let session = existing?.harnessSessionId ? runtime.getSessionRoute(existing.harnessSessionId) : null;
-  const workdir = String(request.workdir || process.cwd()).trim() || process.cwd();
+async function configureMappedSession(nativeId, request, provider, setActive) {
+  await runtime.confirmSessionDirectory();
+  let session = directory.route(nativeId, true);
+  const workdir = String(request.workdir || process.cwd());
+  const managed = isManagedWorkdir(workdir);
   if (!session) {
-    session = isManagedWorkdir(workdir)
-      ? await runtime.createSession(workdir, undefined, "viniper")
-      : await runtime.createProjectSession(workdir, "cli-explicit", "viniper");
-  } else if (!isManagedWorkdir(workdir)) {
-    // Native sessions own their visible history and durable Harness session id.
-    // Bind the selected workdir onto that same owner instead of remapping to a
-    // fresh Harness session and silently losing Provider/tool context.
+    const reservedId = await bindings.reserve(nativeId);
+    session = managed
+      ? await runtime.createSession(workdir, undefined, "viniper", reservedId)
+      : await runtime.createProjectSession(workdir, "cli-explicit", "viniper", reservedId);
+  } else if (!managed) {
     session = await runtime.enableProjectAccess(session.id, workdir, "cli-explicit");
-  } else if (session.projectAccess?.enabled === true) {
+  } else if (managed && session.projectAccess?.enabled === true) {
     throw new Error("受管应用目录不能替换当前项目工作区；Harness session owner 未改变");
   }
   const permissionMode = String(request.permission_mode || "auto");
-  if (!await runtime.setProviderModel(session.id, provider.providerId, provider.model)) {
+  if (!await runtime.setProviderModel(session.id, provider.providerId, provider.model, provider.prepared)) {
     throw new Error(`Harness provider/model unavailable: ${provider.providerId}/${provider.model}`);
   }
   await runtime.setPermissionMode(session.id, permissionMode);
@@ -233,61 +216,69 @@ async function ensureSession(request, provider, { setActive = true } = {}) {
     throw new Error(`Harness permission access unavailable: ${accessSelection}`);
   }
   if (setActive) await runtime.setActiveSession(session.id);
-  sessionMap.sessions[nativeId] = {
+  await bindings.confirm(nativeId, {
     harnessSessionId: session.id,
     providerId: provider.providerId,
     model: provider.model,
     agent: String(request.agent || "viniper"),
-    updatedAt: new Date().toISOString(),
-  };
-  await saveSessionMap();
+  });
   return runtime.getSessionRoute(session.id) || session;
 }
 
-function waitForRunTerminal(sessionId, nativeSessionId, seenEvents, secrets) {
-  return new Promise((resolve) => {
-    let closed = false;
-    let unsubscribe;
-    let lastUsageSignature = "";
-    let lastUsageEmitAt = 0;
-    let pendingUsage = null;
-    const emitUsage = (snapshot, force = false) => {
-      const projected = projectLatestRunUsage(snapshot, sessionId, "");
-      if (!projected) return;
-      const signature = usageProjectionSignature(projected);
-      if (!signature || signature === lastUsageSignature) return;
-      const now = Date.now();
-      if (!force && now - lastUsageEmitAt < 250) {
-        pendingUsage = projected;
-        return;
-      }
-      lastUsageSignature = signature;
-      lastUsageEmitAt = now;
-      pendingUsage = null;
-      writeLine({ ...projected, native_session_id: nativeSessionId });
-    };
-    const finish = (event) => {
-      if (closed) return;
-      emitUsage({ telemetry: application.services.telemetry.snapshot() }, true);
-      if (pendingUsage) {
-        const signature = usageProjectionSignature(pendingUsage);
-        if (signature && signature !== lastUsageSignature) {
-          lastUsageSignature = signature;
-          writeLine({ ...pendingUsage, native_session_id: nativeSessionId });
-        }
-      }
-      closed = true;
-      unsubscribe?.();
-      resolve(event);
-    };
-    unsubscribe = runtime.subscribeEvents(event => {
-      if (event.sessionId !== sessionId || closed) return;
-      seenEvents.count += 1;
-      writeLine({ type: "runtime.event", native_session_id: nativeSessionId, event: sanitize(event, secrets) });
-      if (["run.completed", "run.failed", "run.cancelled"].includes(String(event.type || ""))) finish(event);
-      else if (event.type === "turn.usage.updated") emitUsage({ telemetry: application.services.telemetry.snapshot() });
-    });
+function observeRun(sessionId, nativeSessionId, seenEvents, secrets) {
+  let resolveTerminal;
+  const terminal = new Promise(resolve => { resolveTerminal = resolve; });
+  let closed = false;
+  let lastUsageSignature = "";
+  let lastUsageEmitAt = 0;
+  let pendingUsage = null;
+  const emitUsage = (projected, force = false) => {
+    if (!projected) return;
+    const signature = usageProjectionSignature(projected);
+    if (signature === lastUsageSignature) { pendingUsage = null; return; }
+    const now = Date.now();
+    if (!force && now - lastUsageEmitAt < 250) {
+      pendingUsage = projected;
+      return;
+    }
+    lastUsageSignature = signature;
+    lastUsageEmitAt = now;
+    pendingUsage = null;
+    writeLine({ ...projected, native_session_id: nativeSessionId });
+  };
+  const finish = (event) => {
+    if (closed) return;
+    const runId = event.runId || event.payload?.runId;
+    const record = runId && application.services.telemetry.getRun(event.engineId || "viniper", runId);
+    emitUsage(projectRunUsage(record) || pendingUsage, true);
+    closed = true;
+    resolveTerminal(event);
+  };
+  let runId;
+  const beforeAdmission = [];
+  function project(event) {
+    if (event.turnId !== runId || closed) return;
+    seenEvents.count += 1;
+    writeLine({ type: "runtime.event", native_session_id: nativeSessionId, event: sanitize(event, secrets) });
+    if (["run.completed", "run.failed", "run.cancelled"].includes(String(event.type || ""))) finish(event);
+    else if (event.type === "turn.usage.updated") {
+      const { runId, status, usage } = event.payload;
+      emitUsage(projectRunUsage({ runId, sessionId, status, usage }), status === "reconciled" || status === "unreconciled");
+    }
+  }
+  const unsubscribe = runtime.subscribeEvents(event => {
+    if (event.sessionId !== sessionId || !event.turnId || closed) return;
+    if (runId) project(event);
+    else beforeAdmission.push(event);
   });
+  return {
+    terminal, unsubscribe,
+    bind(acceptedRunId) {
+      runId = acceptedRunId;
+      for (const event of beforeAdmission) project(event);
+      beforeAdmission.length = 0;
+    },
+  };
 }
 
 let loopbackConnection;
@@ -318,8 +309,9 @@ async function connectDesktopMcp() {
 async function run(request) {
   const nativeSessionId = String(request.native_session_id || "");
   if (activeRuns.has(nativeSessionId)) throw new Error("Harness Application Port already owns this session run");
-  const owned = { nativeSessionId, harnessSessionId: "", cancelRequested: false };
+  const owned = { harnessSessionId: "", runId: "", cancelRequested: false };
   activeRuns.set(nativeSessionId, owned);
+  let observation;
   try {
     await connectDesktopMcp();
     if (owned.cancelRequested) {
@@ -337,11 +329,13 @@ async function run(request) {
       return;
     }
     const provider = await configureProvider(request);
+    if (provider.providerId !== "demo" && !provider.prepared) throw new Error("本次选定的模型服务尚未配置完成。");
     const secrets = knownSecrets(provider.secret);
-    const session = await ensureSession(request, provider);
+    const session = await bindings.edit(nativeSessionId, () => configureMappedSession(nativeSessionId, request, provider, true));
     owned.harnessSessionId = session.id;
     writeLine({
       type: "runtime.started",
+      usage_channel: "runtime.usage",
       engine: "harness-runtime",
       contract: "harness-application-port.v2",
       session_id: session.id,
@@ -364,7 +358,7 @@ async function run(request) {
       return;
     }
     const seenEvents = { count: session.eventCount || 0 };
-    const terminal = waitForRunTerminal(session.id, nativeSessionId, seenEvents, secrets);
+    observation = observeRun(session.id, nativeSessionId, seenEvents, secrets);
     const result = await runtime.send({
       sessionId: session.id,
       text: String(request.prompt || ""),
@@ -378,11 +372,13 @@ async function run(request) {
       roomHistory: request.room_transcript && Array.isArray(request.room_history) ? request.room_history : undefined,
       memoryEnabled: request.memory_enabled !== false,
       planning: request.planning === true,
-    });
+    }, provider.prepared);
     if (!result.accepted) throw new Error(`Harness run rejected: ${result.reason || "unknown"}`);
-    if (owned.cancelRequested) await runtime.cancel(session.id);
-    const terminalEvent = await terminal;
-    await runtime.flushRunPersistence(String(terminalEvent?.runId || terminalEvent?.payload?.runId || ""));
+    if (!result.runId) throw new Error("Harness did not identify the accepted run");
+    owned.runId = result.runId;
+    observation.bind(owned.runId);
+    if (owned.cancelRequested) await runtime.cancelRun(owned.runId);
+    const [terminalEvent] = await Promise.all([observation.terminal, runtime.flushRunPersistence(owned.runId)]);
     writeLine({
       type: "runtime.completed",
       engine: "harness-runtime",
@@ -395,13 +391,9 @@ async function run(request) {
       event_count: runtime.getSessionRoute(session.id)?.eventCount || 0,
     });
   } finally {
+    observation?.unsubscribe();
     activeRuns.delete(nativeSessionId);
   }
-}
-
-function mappedHarnessSession(nativeId) {
-  const mapped = sessionMap.sessions[String(nativeId || "")];
-  return mapped?.harnessSessionId ? runtime.getSession(mapped.harnessSessionId) : null;
 }
 
 function visibleNativeSessionSet(command) {
@@ -422,16 +414,10 @@ function publicCollaborationSnapshot(visibleNativeSessionIds) {
   const visible = Array.isArray(visibleNativeSessionIds)
     ? new Set(visibleNativeSessionIds.map((item) => String(item || "")).filter(Boolean))
     : null;
-  const mapped = Object.entries(sessionMap.sessions).flatMap(([nativeSessionId, value]) => {
-    if (visible && !visible.has(nativeSessionId)) return [];
-    const session = value?.harnessSessionId ? runtime.getSession(value.harnessSessionId) : null;
-    return session ? [{
-      native_session_id: nativeSessionId,
-      harness_session_id: session.id,
-      name: String(session.name || session.title || nativeSessionId),
-      state: String(session.runtimeState || session.status || "idle"),
-    }] : [];
-  });
+  const mapped = directory.visibleRoutes(visible).map(({nativeId, session}) => ({
+    native_session_id:nativeId, harness_session_id:session.id,
+    name:session.title || nativeId, state:session.status || "idle",
+  }));
   const nativeByHarness = new Map(mapped.map((item) => [item.harness_session_id, item.native_session_id]));
   const subagentSnapshot = services?.subagentService?.snapshot?.() || {};
   const subagents = [...(subagentSnapshot.active || []), ...(subagentSnapshot.recent || [])]
@@ -545,11 +531,7 @@ function publicSessionMessage(message) {
   return result;
 }
 
-function publicSessionProjection(session) {
-  if (!session || typeof session !== "object") return null;
-  const messages = Array.isArray(session.messages)
-    ? session.messages.map(publicSessionMessage).filter(Boolean)
-    : [];
+function publicSessionProjection(session, messages) {
   return {
     id: String(session.id || ""),
     title: String(session.title || ""),
@@ -563,26 +545,22 @@ function publicSessionProjection(session) {
     pinned: Boolean(session.pinned),
     createdAt: Number(session.createdAt || 0) || 0,
     updatedAt: Number(session.updatedAt || 0) || 0,
-    messages,
+    ...(messages ? { messages: messages.map(publicSessionMessage).filter(Boolean) } : {}),
   };
 }
 
-function publicSessionSnapshot() {
-  const source = typeof runtime?.listSessions === "function" ? runtime.listSessions() : [];
-  const mappedHarnessSessionIds = new Set(
-    Object.values(sessionMap.sessions || {})
-      .map((item) => String(item?.harnessSessionId || ""))
-      .filter(Boolean),
-  );
+function publicSessionSnapshot(command) {
+  const requested = command.session_ids;
+  if (requested !== undefined && (!Array.isArray(requested) || !requested.every(id => typeof id === "string"))) {
+    throw new Error("session_ids must be an array of session IDs");
+  }
+  const routes = requested === undefined ? runtime.listSessionRoutes()
+    : [...new Set(requested)].map(id => runtime.getSessionRoute(id)).filter(Boolean);
+  // Native shell conversations already own their visible history.
+  const mapped = new Set(bindings.entries().map(([, binding]) => binding.harnessSessionId));
   return {
-    // Native shell sessions are already owned by sessions.json.  Their
-    // Harness counterparts exist only to provide runtime/coordination state;
-    // projecting them back into the shell on restart would create duplicate
-    // legacy-harness-* sessions.
-    sessions: source
-      .filter((session) => !mappedHarnessSessionIds.has(String(session?.id || "")))
-      .map(publicSessionProjection)
-      .filter((session) => session && session.id),
+    sessions: routes.filter(route => !mapped.has(route.id)).map(route =>
+      publicSessionProjection(route, command.metadata_only === true ? undefined : runtime.getSessionMessages(route.id))),
   };
 }
 
@@ -602,37 +580,24 @@ function publicProjectIndexSnapshot(snapshot) {
 
 async function handleHarnessOperation(command) {
   const target = String(command.target || "").trim();
-  if (target === "snapshot") return publicHarnessSnapshot();
   const args = command.args && typeof command.args === "object" ? command.args : {};
   const index = services?.projectIndexService;
-  const lsp = services?.lspService;
-  const localModels = services?.localModelService;
-  const extensions = services?.extensionManager || application?.services?.extensionManager;
-  const composition = services?.compositionService;
-  const review = services?.reviewService;
-  const workflows = services?.workflowService;
-  const subagents = services?.subagentService;
-  const providerSettings = services?.providerSettings || application?.services?.providerSettings;
   if (target === "terminal.output") {
-    const session = mappedHarnessSession(String(args.native_session_id || ""));
+    const session = directory.route(String(args.native_session_id || ""));
     if (!session) throw new Error("输出需要所属的 Viniper 会话");
     const executionId = String(args.execution_id || "");
-    const owner = session.activities.find(item => item.presentation?.kind === "terminal-run" && item.presentation.executionId === executionId);
+    const owner = runtime.getSession(session.id)?.activities.find(item => item.presentation?.kind === "terminal-run" && item.presentation.executionId === executionId);
     if (!owner?.runId) throw new Error("此输出不属于当前会话");
     const result = await services.terminalService.outputForSession({
       executionId, stream: String(args.stream || "stdout"), offset: Number(args.offset || 0), maxBytes: 65536,
     }, session.id, { runId: owner.runId, status: owner.presentation.status });
     return sanitize(result, [String(args.host_secret_value || "")]);
   }
-  if (target === "tools.snapshot") {
-    const registry = application?.services?.toolRegistry || services?.toolRegistry;
-    return { names: (registry?.descriptors?.() || []).map((item) => String(item.name || "")).filter(Boolean) };
-  }
   if (target === "session.cleanup-artifacts") {
     const nativeSessionId = String(args.native_session_id || "");
     const runIds = Array.isArray(args.run_ids) ? args.run_ids.map((value) => String(value || "")).filter(Boolean) : [];
     const harnessSessionId = String(args.harness_session_id || args.session_id || "");
-    const mapped = nativeSessionId ? mappedHarnessSession(nativeSessionId) : null;
+    const mapped = nativeSessionId ? directory.route(nativeSessionId) : null;
     if (mapped && typeof application?.cleanupSessionArtifacts === "function") {
       return await application.cleanupSessionArtifacts(mapped.id, runIds);
     }
@@ -659,108 +624,74 @@ async function handleHarnessOperation(command) {
   }
   if (target === "project-index.snapshot") return publicProjectIndexSnapshot(index?.snapshot?.());
   if (target === "project-index.build") return publicProjectIndexSnapshot(await index?.build(String(args.project_root || process.cwd()), true));
-  if (target === "project-index.search") return index?.search(String(args.project_root || process.cwd()), String(args.query || ""));
-  if (target === "lsp.snapshot") return lsp?.snapshot?.() || { status: "unavailable" };
-  if (target === "lsp.navigate") {
-    if (!lsp?.navigate) throw new Error("LSP 服务不可用");
-    return lsp.navigate({
-      operation: String(args.operation || "definition"),
-      projectRoot: String(args.project_root || process.cwd()),
-      path: String(args.path || ""),
-      symbol: String(args.symbol || ""),
-      line: Number(args.line || 1),
-      character: Number(args.character || 0),
-    });
+  if (target === "project-index.search") {
+    const scope = command.selected_project === true ? "selected-project" : "indexed";
+    return index?.search(String(args.project_root || ""), String(args.query || ""), scope);
   }
-  if (target === "local-models.snapshot") return localModels?.snapshot?.() || { records: [], status: "unavailable" };
-  if (target === "local-models.register") {
-    if (!localModels?.registerLoopback) throw new Error("本地模型服务不可用");
-    return { changed: await localModels.registerLoopback(args) };
-  }
-  if (target === "local-models.confirm") {
-    if (!localModels?.confirmAdoption) throw new Error("本地模型采用操作不可用");
-    return { changed: await localModels.confirmAdoption(String(args.id || ""), String(args.version_id || "")) };
-  }
-  if (target === "local-models.update") {
-    if (!localModels?.requestUpdate) throw new Error("本地模型更新操作不可用");
-    return { changed: await localModels.requestUpdate(String(args.id || ""), String(args.version_id || "")) };
-  }
-  if (target === "local-models.apply-update") {
-    if (!localModels?.confirmUpdate) throw new Error("本地模型更新确认不可用");
-    return { changed: await localModels.confirmUpdate(String(args.id || "")) };
-  }
-  if (target === "extensions.snapshot") return extensions?.snapshot?.() || { records: [], staged: [], mcpConnections: [] };
-  if (!extensions) throw new Error("扩展服务不可用");
-  if (target === "extensions.stage") return { staged: await extensions.stage({ source: String(args.source || "user"), location: String(args.location || ""), ...(args.version_override ? { versionOverride: String(args.version_override) } : {}) }) };
-  if (target === "extensions.install") return { installed: await extensions.install(String(args.staging_id || "")) };
-  if (target === "extensions.enable") return { changed: await extensions.setEnabled(String(args.id || ""), Boolean(args.enabled)) };
-  if (target === "extensions.trust") return { changed: await extensions.trust(String(args.id || ""), String(args.version || "")) };
-  if (target === "extensions.update") return { changed: await extensions.requestUpdate(String(args.id || ""), String(args.staging_id || "")) };
-  if (target === "extensions.apply-update") return { changed: await extensions.confirmUpdate(String(args.id || "")) };
-  if (target === "extensions.rollback") return { changed: await extensions.requestRollback(String(args.id || "")) };
-  if (target === "extensions.confirm-rollback") return { changed: await extensions.confirmRollback(String(args.id || "")) };
-  if (target === "extensions.mcp.configure") return extensions.configureMcp({ id: String(args.id || ""), endpoint: String(args.endpoint || "") });
-  if (target === "extensions.mcp.connect") return extensions.connectMcp(String(args.id || ""));
-  if (target === "extensions.mcp.disconnect") return { changed: await extensions.disconnectMcp(String(args.id || "")) };
-  if (target === "extensions.mcp.status") return { connections: extensions.snapshot?.().mcpConnections || [] };
-  if (target === "extensions.mcp.refresh") {
-    if (typeof extensions.refreshMcp !== "function") throw new Error("当前 ExtensionManager 未提供 MCP refresh 操作");
-    return extensions.refreshMcp(String(args.id || ""));
-  }
-  if (target === "provider.snapshot") return publicHarnessSnapshot().provider_settings || {};
-  if (target === "provider.capabilities.snapshot") return publicHarnessSnapshot().provider_catalog || {};
-  if (target === "provider.network.snapshot") return publicHarnessSnapshot().provider_catalog || {};
-  if (target === "provider.capabilities") {
-    const profileId = String(args.profile_id || "");
-    if (!profileId || !args.capabilities || typeof args.capabilities !== "object") return publicHarnessSnapshot().provider_catalog || {};
-    return { changed: await providerSettings.setEnabledCapabilities(profileId, args.capabilities) };
-  }
-  if (target === "provider.network") {
-    const profileId = String(args.profile_id || "");
-    if (!profileId || !args.network || typeof args.network !== "object") return publicHarnessSnapshot().provider_catalog || {};
-    return { changed: await providerSettings.setNetworkSettings(profileId, args.network) };
-  }
-  if (target === "provider.test") {
-    const profileId = String(args.profile_id || "");
-    if (!profileId) throw new Error("Provider profile is required");
-    return providerSettings.testConnection(profileId);
-  }
-  if (target === "review.snapshot") return { reviews: review?.list?.() || [] };
-  if (target === "review.run" || target === "review.start") {
-    if (!review?.run) throw new Error("Review 服务不可用");
-    const settings = providerSettings?.snapshot?.() || {};
-    const profiles = settings.profiles || {};
-    const profileId = String(args.profile_id || (profiles.deepseek ? "deepseek" : Object.keys(profiles)[0] || "deepseek"));
-    const configuration = profiles[profileId] || {};
-    const evidence = Array.isArray(args.evidence)
-      ? args.evidence.map((item) => ({ ...item, summary: String(item?.summary || "只读证据") }))
-      : (String(args.evidence_summary || "").trim() ? [{ kind: "user", summary: String(args.evidence_summary).trim() }] : []);
-    const frozenProvider = {
-      providerId: profileId,
-      profileId,
-      modelId: String(configuration.selectedModel || configuration.models?.[0] || ""),
-      permissionMode: "default",
-      tools: [],
-      cachePlan: configuration.cachePlan || {},
-      contextProfile: configuration.contextProfile || {},
-    };
-    return { review: await review.run({ policy: "on", changed: true, workspaceId: String(args.workspace_id || ""), round: Number(args.round || 1), evidence, frozenProvider, execute: undefined }) };
-  }
-  if (target === "composition.snapshot") return composition?.centerSnapshot?.("desktop") || {};
-  if (target === "composition.set-preset") return { composition: composition.setPreset(String(args.preset || "standard")), };
-  if (target === "composition.select-custom") return { composition: composition.selectCustom(String(args.name || "")), };
-  if (target === "composition.restore-default") return { composition: composition.restoreDefault(), };
-  if (target === "composition.save-custom") {
-    if (!composition?.copyPreset) throw new Error("当前能力组合服务不支持保存自定义组合");
-    return { composition: await composition.copyPreset(String(args.source || "standard"), String(args.name || "")) };
-  }
-  if (target === "workflows.snapshot") return workflows?.snapshot?.() || { definitions: [], runs: [] };
-  if (target === "subagents.snapshot") return subagents?.snapshot?.() || { active: [], recent: [] };
-  if (target === "subagents.cancel") return { changed: await subagents.cancel(String(args.id || "")) };
   throw new Error(`unsupported Harness operation: ${target}`);
 }
 
-// Independent opinions use the same provider adapter. Each request contains only the current question.
+async function scheduleOperation(command) {
+  const scheduler = application.services.scheduler;
+  if (command.op === "scheduler.snapshot") {
+    const scope = typeof command.history_for === "string" ? {scheduleId:command.history_for}
+      : command.history_scope === "by-schedule" ? "by-schedule" : "recent";
+    const result = scheduler.snapshot(scope);
+    result.definitions = result.definitions.map(d => ({...d, native_session_id:directory.nativeIdFor(d.target.sessionId)}));
+    return result;
+  }
+  if (command.op === "scheduler.prepare" || command.op === "scheduler.create") {
+    return scheduleAdmissions.run(async () => {
+      const key = command.submission_id;
+      const id = key === undefined ? undefined : scheduleSubmissionId(key);
+      const prior = key === undefined ? undefined : scheduler.submitted(key);
+      if (prior) {
+        if (prior.status === "deleted" && command.op === "scheduler.create") throw new Error("原定时任务已移除，请重新创建。");
+        if (directory.nativeIdFor(prior.target.sessionId) !== command.native_session_id) throw new Error("提交标识已属于其他会话。");
+        return {id, schedule:prior};
+      }
+      const draft = {name:command.title, prompt:command.prompt,
+        schedule:{kind:"cron",expression:command.cron,timeZone:command.time_zone||"Asia/Shanghai"}};
+      scheduler.validateDraft(draft);
+      if (command.op === "scheduler.prepare") {
+        if (command.workdir !== undefined && !directory.route(command.native_session_id)) {
+          const reason = await unavailableProjectReason(command.workdir);
+          if (reason) throw new Error(reason);
+        }
+        return {id, schedule:null};
+      }
+      if (command.session) await ensureCollaborationSessions([command.session]);
+      const target = directory.route(command.native_session_id);
+      if (!target) throw new Error("目标会话尚未注册");
+      return {schedule:await scheduler.create({...draft, target:{kind:"existing-session",sessionId:target.id}},key)};
+    });
+  }
+  if (command.op === "scheduler.delete") {
+    return scheduleAdmissions.run(async () => {
+      if (command.submission_id) {
+        const prior = scheduler.submitted(command.submission_id);
+        if (!prior) return {changed:false};
+        if (prior.id !== command.id || directory.nativeIdFor(prior.target.sessionId) !== command.native_session_id)
+          throw new Error("定时任务所属会话已经改变。");
+      }
+      return {changed:await scheduler.delete(command.id)};
+    });
+  }
+  if (command.op === "scheduler.claim") return {due:(await scheduler.claimDue()).map(d => ({...d, native_session_id:directory.nativeIdFor(d.target.sessionId)}))};
+  if (command.op === "scheduler.defer") { await scheduler.deferExternal(command.id, command.claim_id); return {ok:true}; }
+  if (command.op === "scheduler.update") {
+    const edit = {name:command.title,prompt:command.prompt,schedule:{kind:"cron",expression:command.cron,timeZone:command.time_zone||"Asia/Shanghai"}};
+    try { return {changed:await scheduler.update(command.id, edit, command.original)}; }
+    catch (error) {
+      if (error instanceof ScheduleEditConflict) return {changed:false, conflict:true};
+      throw error;
+    }
+  }
+  if (command.op === "scheduler.record") { await scheduler.recordExternal(command.id, command.accepted, command.detail, command.claim_id); return {ok:true}; }
+  if (command.op === "scheduler.toggle") return {changed:await scheduler.setEnabled(command.id, Boolean(command.enabled))};
+  throw new Error("Unknown scheduler operation");
+}
+
 async function handleControl(command) {
   const requestId = String(command.request_id || "");
   try {
@@ -768,31 +699,13 @@ async function handleControl(command) {
     if (command.op === "turn.workspace-policy") {
       data = {needs_snapshot: !command.planning && !isConversationOnlyTurn(command.user_text, command.document_context)};
     } else if (command.op === "run.steer") {
-      const owned = mappedHarnessSession(command.native_session_id);
-      const active = owned && runtime.listRuns(owned.id).find((run) => ["queued", "running", "waiting", "waiting_resource", "recovering", "replaying"].includes(run.status));
-      if (!active) throw new Error("当前会话没有可引导的运行");
-      data = { receipt: await runtime.steer(active.runId, String(command.message || "")) };
+      const owned = activeRuns.get(String(command.native_session_id || ""));
+      if (!owned?.runId) throw new Error("当前会话没有可引导的前台运行");
+      data = { receipt: await runtime.steer(owned.runId, String(command.message || "")) };
     } else if (command.op.startsWith("scheduler.")) {
-      const scheduler = application.services.scheduler;
-      if (command.op === "scheduler.snapshot") { data = scheduler.snapshot(); data.definitions = data.definitions.map(d => ({...d, native_session_id: nativeIdForHarness(d.target.sessionId)})); }
-      else if (command.op === "scheduler.create") {
-        const draft = {name:command.title, prompt:command.prompt,
-          schedule:{kind:"cron",expression:command.cron,timeZone:command.time_zone||"Asia/Shanghai"}};
-        scheduler.validateDraft(draft);
-        if (command.session) await ensureCollaborationSessions([command.session]);
-        const target = mappedHarnessSession(command.native_session_id);
-        if (!target) throw new Error("目标会话尚未注册");
-        data = { schedule: await scheduler.create({...draft,
-          target:{kind:"existing-session",sessionId:target.id}}) };
-      } else if (command.op === "scheduler.claim") data = { due: (await scheduler.claimDue()).map(d => ({...d, native_session_id: nativeIdForHarness(d.target.sessionId)})) };
-      else if (command.op === "scheduler.defer") { await scheduler.deferExternal(command.id); data = {ok:true}; }
-      else if (command.op === "scheduler.update") data = {changed:await scheduler.update(command.id, {name:command.title,prompt:command.prompt,schedule:{kind:"cron",expression:command.cron,timeZone:command.time_zone||"Asia/Shanghai"}})};
-      else if (command.op === "scheduler.record") { await scheduler.recordExternal(command.id, command.accepted, command.detail); data = {ok:true}; }
-      else if (command.op === "scheduler.delete") data = {changed:await scheduler.delete(command.id)};
-      else if (command.op === "scheduler.toggle") data = {changed:await scheduler.setEnabled(command.id, Boolean(command.enabled))};
-      else throw new Error("Unknown scheduler operation");
+      data = await scheduleOperation(command);
     } else if (command.op === "goals.load") {
-      data = { goals: await application.services.storage.loadSetting("viniper.goals.v2") || null };
+      data = { goals: await application.services.storage.loadSetting("viniper.goals.v2") ?? null };
     } else if (command.op === "goals.save") {
       await application.services.storage.saveSetting("viniper.goals.v2", command.goals || {});
       data = { saved: true };
@@ -802,19 +715,15 @@ async function handleControl(command) {
       const rows = Array.isArray(command.sessions) ? command.sessions : [];
       data = { ensured: await ensureCollaborationSessions(rows) };
     } else if (command.op === "sessions.snapshot") {
-      data = publicSessionSnapshot();
-    } else if (command.op === "sessions.delete") {
-      const nativeSessionId = String(command.native_session_id || "");
-      if (!nativeSessionId) throw new Error("native session id is required");
-      if (activeRuns.has(nativeSessionId)) throw new Error("active Harness session cannot be deleted");
-      const mapped = sessionMap.sessions[nativeSessionId];
-      let deleted = false;
-      if (mapped?.harnessSessionId) {
-        deleted = await application.deleteSession(String(mapped.harnessSessionId));
-      }
-      delete sessionMap.sessions[nativeSessionId];
-      await saveSessionMap();
-      data = { deleted: Boolean(deleted), mapping_removed: true, native_session_id: nativeSessionId };
+      data = publicSessionSnapshot(command);
+    } else if (command.op === "sessions.prepare-delete") {
+      data = await scheduleAdmissions.run(() => directory.prepare(String(command.native_session_id || ""), String(command.deletion_id || "")));
+    } else if (command.op === "sessions.abort-delete") {
+      data = await directory.abort(String(command.native_session_id || ""), String(command.deletion_id || ""));
+    } else if (command.op === "sessions.delete" || command.op === "sessions.commit-delete") {
+      const receipt = command.op === "sessions.commit-delete"
+        ? {ticket:String(command.deletion_id || ""), owner:command.expected_owner} : undefined;
+      data = await directory.remove(String(command.native_session_id || ""), receipt);
     } else if (command.op === "harness.snapshot") {
       data = publicHarnessSnapshot();
     } else if (command.op === "harness.operation") {
@@ -831,10 +740,23 @@ async function handleControl(command) {
       // Harness runtime owns a durable session id.  Resolve against the
       // mapped Harness session so a pending approval is correlated to the
       // same session/run/call that emitted the interaction event.
-      const mapped = mappedHarnessSession(sessionId);
+      const mapped = directory.route(sessionId);
       const ownedRun = activeRuns.get(sessionId);
       const harnessSessionId = mapped?.id || ownedRun?.harnessSessionId || sessionId;
       data = { resolved: await application.services.runtime.resolveToolApproval(harnessSessionId, runId, callId, decision) };
+    } else if (command.op === "diagnostics.export") {
+      // Only the host creates this private directory; the renderer never supplies a destination.
+      const directory = command.report_directory;
+      if (typeof directory !== "string" || !/^diagnostics-[A-Za-z0-9_-]{1,64}$/.test(directory)) {
+        throw new Error("Invalid diagnostic export directory");
+      }
+      const file = await fsp.open(path.join(runtimeRoot, directory, "report.json"), "wx", 0o600);
+      try {
+        await file.writeFile(JSON.stringify(application.getDiagnosticsPreview(), null, 2), "utf8");
+        data = { exported: true };
+      } finally {
+        await file.close();
+      }
     } else if (command.op === "capabilities.snapshot") {
       const host = application?.services || services || {};
       data = {
@@ -874,22 +796,15 @@ async function handleControl(command) {
       }
     } else if (command.op === "collaboration.delegate") {
       requireVisibleNativeSessions(command, command.source_native_session_id, command.target_native_session_id);
-      const source = mappedHarnessSession(command.source_native_session_id);
-      const target = mappedHarnessSession(command.target_native_session_id);
+      const source = directory.route(command.source_native_session_id);
+      const target = directory.route(command.target_native_session_id);
       if (!source || !target) throw new Error("委派需要两个已映射的 Viniper Harness 会话");
       const receipt = await application.delegateTask(source.id, target.id, String(command.task || ""));
       data = { accepted: true, id: String(receipt?.id || receipt?.envelopeId || ""), status: String(receipt?.status || "queued") };
-    } else if (command.op === "collaboration.send") {
-      requireVisibleNativeSessions(command, command.source_native_session_id, command.target_native_session_id);
-      const source = mappedHarnessSession(command.source_native_session_id);
-      const target = mappedHarnessSession(command.target_native_session_id);
-      if (!source || !target) throw new Error("发送消息需要两个已映射的 Viniper Harness 会话");
-      const envelope = await application.sendMessage(source.id, target.id, String(command.message || ""));
-      data = { accepted: true, id: String(envelope?.id || ""), status: String(envelope?.status || "delivered") };
     } else if (command.op === "collaboration.wait") {
       requireVisibleNativeSessions(command, command.native_session_id, command.from_native_session_id);
-      const session = mappedHarnessSession(command.native_session_id);
-      const source = mappedHarnessSession(command.from_native_session_id);
+      const session = directory.route(command.native_session_id);
+      const source = directory.route(command.from_native_session_id);
       if (!session || (command.from_native_session_id && !source)) throw new Error("等待需要已映射的 Viniper Harness 会话");
       data = await application.waitForMessage(session.id, {
         ...(source ? { fromSessionId: source.id } : {}),
@@ -897,46 +812,25 @@ async function handleControl(command) {
         ...(command.correlation_id ? { correlationId: String(command.correlation_id) } : {}),
         ...(Number(command.timeout_ms) > 0 ? { timeoutMs: Number(command.timeout_ms) } : {}),
       });
-    } else if (command.op === "collaboration.cancel-wait") {
-      requireVisibleNativeSessions(command, command.native_session_id);
-      const session = mappedHarnessSession(command.native_session_id);
-      if (!session) throw new Error("取消等待需要已映射的 Viniper Harness 会话");
-      data = { changed: await application.services.coordination.cancelWait(session.id, String(command.wait_id || "") || undefined) };
-    } else if (command.op === "collaboration.mark-read") {
-      requireVisibleNativeSessions(command, command.native_session_id);
-      const session = mappedHarnessSession(command.native_session_id);
-      if (!session) throw new Error("读取结果需要已映射的 Viniper Harness 会话");
-      const envelope = await application.services.coordination.readEnvelope(session.id, String(command.envelope_id || ""));
-      data = { changed: Boolean(envelope), envelope: envelope ? sanitize(envelope) : null };
-    } else if (command.op === "subagent.spawn") {
-      requireVisibleNativeSessions(command, command.parent_native_session_id, command.target_native_session_id);
-      const parent = mappedHarnessSession(command.parent_native_session_id);
-      const target = mappedHarnessSession(command.target_native_session_id);
-      if (!parent || !target) throw new Error("子 Agent 需要已映射的父会话和目标会话");
-      const receipt = await application.spawnSubagent({
-        parentSessionId: parent.id,
-        targetSessionId: target.id,
-        prompt: String(command.prompt || ""),
-        permissionMode: String(command.permission_mode || parent.permissionMode || "default"),
-      });
-      data = { accepted: true, id: String(receipt?.id || ""), status: String(receipt?.status || "running") };
-    } else if (command.op === "subagent.cancel") {
-      data = { changed: await application.cancelSubagent(String(command.id || "")) };
     } else {
       throw new Error(`unsupported control operation: ${command.op}`);
     }
-    writeLine({ type: "control.response", request_id: requestId, ok: true, data });
+    await writeControlReply(command, { type: "control.response", request_id: requestId, ok: true, data });
   } catch (error) {
     writeLine({ type: "control.response", request_id: requestId, ok: false, error: String(error?.message || error) });
   }
 }
 
 async function bootstrap() {
-  await fsp.mkdir(runtimeRoot, { recursive: true });
-  await loadSessionMap();
+  await bindings.load();
+  const projectPrivateRoots = JSON.parse(process.env.VINIPER_HARNESS_PROJECT_PRIVATE_ROOTS || "[]");
+  if (!Array.isArray(projectPrivateRoots) || !projectPrivateRoots.every(root => typeof root === "string" && path.isAbsolute(root))) {
+    throw new Error("Invalid host project scope");
+  }
   const bundle = await createHarnessApplication({
     dataRoot: runtimeRoot,
     assetsRoot,
+    projectPrivateRoots,
     workingDirectory: process.env.VINIPER_HARNESS_WORKDIR || process.cwd(),
     secretVault,
     approvalHostMode: "interactive",
@@ -951,6 +845,7 @@ async function bootstrap() {
   });
   application = bundle.application;
   runtime = bundle.runtime;
+  directory = new NativeSessionDirectory(bindings, runtime, nativeId => activeRuns.has(nativeId));
   services = bundle;
   writeLine({
     type: "bridge.ready",
@@ -961,35 +856,44 @@ async function bootstrap() {
   });
 }
 
+async function dispatch(command) {
+  if (command.op === "cancel") {
+    const owned = activeRuns.get(String(command.native_session_id || ""));
+    if (owned) {
+      owned.cancelRequested = true;
+      if (owned.runId) await runtime.cancelRun(owned.runId);
+    }
+    return;
+  }
+  if (command.op === "run") {
+    try {
+      await run(command);
+    } catch (error) {
+      writeLine({ type: "runtime.failed", engine: "harness-runtime", contract: "harness-application-port.v2",
+        native_session_id: String(command.native_session_id || ""), message: String(error?.message || error) });
+    }
+    return;
+  }
+  await handleControl(command);
+}
+
 async function main() {
-  await bootstrap();
-  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rl.on("line", (line) => {
-    let command;
-    try { command = JSON.parse(line); } catch { return; }
-    if (!command || typeof command !== "object") return;
-    if (command.op === "cancel") {
-      const owned = activeRuns.get(String(command.native_session_id || ""));
-      if (owned) {
-        owned.cancelRequested = true;
-        if (owned.harnessSessionId) void runtime.cancel(owned.harnessSessionId);
-      }
-      return;
-    }
-    if (command.op === "run") {
-      void run(command).catch((error) => {
-        const nativeSessionId = String(command.native_session_id || "");
-        activeRuns.delete(nativeSessionId);
-        writeLine({ type: "runtime.failed", engine: "harness-runtime", contract: "harness-application-port.v2", native_session_id: nativeSessionId, message: String(error?.message || error) });
-      });
-      return;
-    }
-    if (["turn.workspace-policy", "capabilities.snapshot", "plugins.snapshot", "subagent.spawn", "sessions.snapshot", "sessions.ensure", "sessions.delete", "harness.snapshot", "harness.operation", "permissions.snapshot", "permission.resolve"].includes(command.op) || /^(discussion|collaboration|scheduler|goals)\./.test(String(command.op || "")) || command.op === "run.steer") {
-      void handleControl(command);
-    }
-  });
-  await new Promise((resolve) => rl.once("close", resolve));
-  await application?.dispose?.();
+  const lease = await acquireDataRootLease(runtimeRoot, "Viniper 桌面");
+  const requests = new PendingOperations();
+  try {
+    await bootstrap();
+    const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+    rl.on("line", (line) => {
+      let command;
+      try { command = JSON.parse(line); } catch { return; }
+      if (typeof command?.op === "string") requests.track(dispatch(command));
+    });
+    await new Promise((resolve) => rl.once("close", resolve));
+  } finally {
+    await requests.drain();
+    await application?.dispose();
+    await lease.release();
+  }
 }
 
 void main().catch((error) => {

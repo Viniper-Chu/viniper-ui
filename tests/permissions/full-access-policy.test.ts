@@ -76,3 +76,92 @@ test("fail-closed CLI rejects manual review but permits explicit full access", a
   });
   assert.deepEqual(await full.resolution, { allowed: true, reason: "full-access" });
 });
+
+test("restored project trust retains a literal space or backslash in a POSIX directory name", { skip: process.platform === "win32" }, async () => {
+  for (const spelling of ["/projects/Notes ", "/projects/Notes\\"]) {
+    let stored = [spelling];
+    const policy = new PermissionPolicy("interactive", Date.now, {
+      loadTrustedProjectRoots: async () => [...stored],
+      saveTrustedProjectRoots: async roots => { stored = [...roots]; },
+    });
+    await policy.initialize();
+    policy.freezeRun("original", "approved", spelling + "/");
+    policy.freezeRun("sibling", "separate", "/projects/Notes");
+    assert.deepEqual(policy.snapshot().access.activeRuns.map(run => run.runId), ["approved"]);
+    await policy.setAccess("another", "/projects/unrelated", "project-trusted");
+    assert.ok(stored.includes(spelling));
+  }
+});
+
+test("root keys preserve drive roots and use the host's path separators", async () => {
+  const { projectRootKey } = await import("../../src/core/project-root");
+  assert.equal(projectRootKey("C:/Courses/Math//", "win32"), projectRootKey("c:\\courses\\math", "win32"));
+  assert.notEqual(projectRootKey("C:/", "win32"), projectRootKey("C:", "win32"));
+  assert.equal(projectRootKey("//files/share/", "win32"), projectRootKey("\\\\files\\share", "win32"));
+  assert.equal(projectRootKey("/", "darwin"), "/");
+  assert.notEqual(projectRootKey("/", "darwin"), projectRootKey("", "darwin"));
+});
+
+test("project trust is invisible until saved, and an unrelated successful save cannot revive a rejected grant", async () => {
+  let stored: string[] = [];
+  let begin!: () => void, reject!: (err: Error) => void;
+  const pending = new Promise<void>(resolve => { begin = resolve; });
+  let first = true;
+  const policy = new PermissionPolicy("interactive", Date.now, {
+    loadTrustedProjectRoots: async () => stored.slice(),
+    saveTrustedProjectRoots: async roots => {
+      if (first) {
+        first = false;
+        await new Promise<void>((_, fail) => { reject = fail; begin(); });
+      }
+      stored = roots.slice();
+    },
+  });
+  await policy.initialize();
+  const denied = policy.setAccess("one", "/first", "project-trusted");
+  await pending;
+  policy.freezeRun("one", "pending-run", "/first");
+  const during = policy.snapshot().access;
+  const next = policy.setAccess("two", "/second", "project-trusted");
+  const rejection = assert.rejects(denied, /fixture/);
+  reject(new Error("fixture storage rejection"));
+  await rejection;
+  assert.ok(await next);
+  assert.deepEqual(during.activeRuns, []);
+  assert.deepEqual(during.trustedProjects, []);
+  assert.deepEqual(stored, ["/second"]);
+  assert.deepEqual(policy.snapshot().access.trustedProjects, stored);
+});
+
+test("a failed persistent revocation stays suppressed for new runs in this process and can be retried", async () => {
+  let stored = ["/example"], fail = true;
+  const policy = new PermissionPolicy("interactive", Date.now, {
+    loadTrustedProjectRoots: async () => stored.slice(),
+    saveTrustedProjectRoots: async roots => {
+      if (fail) throw new Error("fixture unavailable");
+      stored = roots.slice();
+    },
+  });
+  await policy.initialize();
+  await assert.rejects(policy.setAccess("one", "/example", "standard"), /fixture unavailable/);
+  policy.freezeRun("two", "after-clear", "/example");
+  assert.deepEqual(policy.snapshot().access.activeRuns, []);
+  assert.deepEqual(stored, ["/example"]);
+  fail = false;
+  assert.ok(await policy.setAccess("one", "/example", "standard"));
+  assert.deepEqual(stored, []);
+});
+
+test("an already started review retains its original project decision after settings change", async () => {
+  const policy = new PermissionPolicy("interactive");
+  await policy.initialize();
+  policy.freezeRun("original", "old-run", "/example");
+  await policy.setAccess("settings", "/example", "project-trusted");
+  policy.freezeRun("next", "new-run", "/example");
+  const review = (sessionId: string, runId: string) => policy.begin({
+    sessionId, runId, projectRoot: "/example", permissionMode: "review",
+    tool: { ...writeTool, name: "project.test-fixture" }, signal: new AbortController().signal,
+  });
+  assert.equal(review("original", "old-run").state, "rejected");
+  assert.equal(review("next", "new-run").state, "allowed");
+});

@@ -1,6 +1,6 @@
 import { ProviderEvent, ProviderRequest } from "../../../../core/provider-contracts";
 import { ModelProvider } from "../../model-provider";
-import { ProviderTransport } from "../shared/provider-transport";
+import { ProviderTransport, ProviderTransportError } from "../shared/provider-transport";
 import {
   descriptorFor,
   numberOrNull,
@@ -9,7 +9,7 @@ import {
   stableInstructions,
   usage,
 } from "../shared/protocol-helpers";
-import { readSseFrames } from "../shared/sse";
+import { decodeProviderFrame, readSseFrames } from "../shared/sse";
 
 export class SenseNovaProvider implements ModelProvider {
   readonly descriptor;
@@ -30,9 +30,11 @@ export class SenseNovaProvider implements ModelProvider {
     if (!response.body) throw new Error("Provider 未返回流式响应体。");
     let usageRecord: SenseNovaUsage | undefined;
     for await (const frame of readSseFrames(response.body, signal)) {
-      if (!frame.data || frame.data === "[DONE]") continue;
-      const envelope = JSON.parse(frame.data) as SenseNovaEnvelope;
+      const envelope = decodeProviderFrame<SenseNovaEnvelope>(frame);
+      if (!envelope) continue;
       const payload = envelope.data ?? envelope;
+      if (payload.error) throw new ProviderTransportError("stream-error");
+      if (payload.choices?.[0]?.finish_reason === "length") yield {kind: "response.incomplete", reason: "output-limit"};
       const choiceDelta = payload.choices?.[0]?.delta;
       const text = typeof choiceDelta === "string"
         ? choiceDelta
@@ -64,9 +66,10 @@ interface SenseNovaUsage {
 }
 
 interface SenseNovaPayload {
+  error?: unknown;
   content?: string;
   delta?: { content?: string };
-  choices?: Array<{ delta?: string | { content?: string } }>;
+  choices?: Array<{ finish_reason?: string; delta?: string | { content?: string } }>;
   usage?: SenseNovaUsage;
 }
 

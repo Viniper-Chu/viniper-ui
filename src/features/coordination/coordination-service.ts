@@ -1,3 +1,4 @@
+import { cloneJson } from "../../core/json-snapshot";
 import {
   CoordinationEnvelope,
   CoordinationEnvelopeType,
@@ -62,7 +63,7 @@ export class CoordinationService {
     const engineId = this.assertRoute(sourceSessionId, targetSessionId, body);
     const envelope = await this.createEnvelope({ engineId, sourceSessionId, targetSessionId, body, type: "message" });
     await this.resolveWait(targetSessionId, envelope);
-    return clone(envelope);
+    return cloneJson(envelope);
   }
 
   async delegateTask(
@@ -73,7 +74,7 @@ export class CoordinationService {
   ): Promise<CoordinationEnvelope> {
     const engineId = this.assertRoute(sourceSessionId, targetSessionId, body);
     const envelope = await this.createEnvelope({ engineId, sourceSessionId, targetSessionId, body, type: "delegation" });
-    await onEnvelope?.(clone(envelope));
+    await onEnvelope?.(cloneJson(envelope));
     const target = this.runtime.getSession(targetSessionId)!;
     const result = await this.runtime.send({
       engineId,
@@ -87,7 +88,7 @@ export class CoordinationService {
     if (!result.accepted) {
       await this.completeDelegation(envelope.id, targetSessionId, sourceSessionId, `委派未进入目标会话：${result.reason ?? "未知原因"}`);
     }
-    return clone(this.envelopes.get(envelope.id)!);
+    return cloneJson(this.envelopes.get(envelope.id)!);
   }
 
   async waitForMessage(
@@ -121,7 +122,7 @@ export class CoordinationService {
     };
     const accepted = await this.runtime.setCoordinationWait(sessionId, wait);
     if (accepted) this.scheduleWait(wait);
-    return accepted ? { waiting: true, wait: clone(wait) } : { waiting: false };
+    return accepted ? { waiting: true, wait: cloneJson(wait) } : { waiting: false };
   }
 
   async cancelWait(sessionId: string, waitId?: string): Promise<boolean> {
@@ -143,13 +144,13 @@ export class CoordinationService {
     const envelope = this.envelopes.get(envelopeId);
     if (!envelope || envelope.targetSessionId !== sessionId) return undefined;
     await this.markRead(sessionId, envelopeId);
-    return clone(this.envelopes.get(envelopeId)!);
+    return cloneJson(this.envelopes.get(envelopeId)!);
   }
 
   snapshot(): CoordinationSnapshot {
     const envelopes = this.latestEnvelopes();
     const sessionIds = new Set(envelopes.map((envelope) => envelope.targetSessionId));
-    return clone({
+    return cloneJson({
       envelopes,
       waits: this.runtime.listSessions()
         .map((session) => session.waitingFor)
@@ -277,7 +278,7 @@ export class CoordinationService {
 
   private async append(envelope: CoordinationEnvelope): Promise<void> {
     this.envelopes.set(envelope.id, envelope);
-    await this.persistence.appendCoordination(clone(envelope));
+    await this.persistence.appendCoordination(cloneJson(envelope));
     this.publish();
   }
 
@@ -334,8 +335,4 @@ function matchesFilter(
   return (!filter.fromSessionId || envelope.sourceSessionId === filter.fromSessionId)
     && (!filter.envelopeType || envelope.type === filter.envelopeType)
     && (!filter.correlationId || envelope.correlationId === filter.correlationId);
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
 }

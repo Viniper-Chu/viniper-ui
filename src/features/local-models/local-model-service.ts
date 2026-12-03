@@ -1,3 +1,5 @@
+import { isLoopbackHostname } from "../../core/loopback";
+import { cloneJson } from "../../core/json-snapshot";
 import { LocalModelPersistence } from "../../core/ports";
 import {
   LocalModelRecord,
@@ -25,7 +27,7 @@ export class LocalModelService {
     if (this.initialized) return;
     const saved = await this.persistence?.loadLocalModels();
     for (const record of saved ?? []) {
-      const restored = clone(record);
+      const restored = cloneJson(record);
       this.records.set(restored.id, restored);
       if (restored.status === "installed" && restored.activeVersionId) this.onChange?.(restored);
     }
@@ -33,7 +35,7 @@ export class LocalModelService {
   }
 
   snapshot(): LocalModelSnapshot {
-    return clone({
+    return cloneJson({
       cloudDefault: true as const,
       records: [...this.records.values()].sort((left, right) => left.label.localeCompare(right.label)),
       maxConcurrency: Math.min(8, Math.max(1, Math.trunc(this.maxConcurrency))),
@@ -75,7 +77,7 @@ export class LocalModelService {
     delete record.pendingVersionId;
     record.status = "installed";
     await this.persist();
-    this.onChange?.(clone(record));
+    this.onChange?.(cloneJson(record));
     return true;
   }
 
@@ -86,7 +88,7 @@ export class LocalModelService {
     record.pendingVersionId = versionId;
     record.status = "update-available";
     await this.persist();
-    this.onChange?.(clone(record));
+    this.onChange?.(cloneJson(record));
     return true;
   }
 
@@ -102,7 +104,7 @@ export class LocalModelService {
     delete record.pendingVersionId;
     record.status = "installed";
     await this.persist();
-    this.onChange?.(clone(record));
+    this.onChange?.(cloneJson(record));
     return true;
   }
 
@@ -134,21 +136,16 @@ export class LocalModelService {
 
   private async persist(): Promise<void> {
     if (!this.persistence) return;
-    await this.persistence.saveLocalModels([...this.records.values()].map(clone));
+    await this.persistence.saveLocalModels([...this.records.values()].map(cloneJson));
   }
 }
 
 function isLoopbackEndpoint(endpoint: string): boolean {
   try {
     const url = new URL(endpoint);
-    const host = url.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
     return (url.protocol === "http:" || url.protocol === "https:")
-      && (host === "localhost" || host === "127.0.0.1" || host === "::1");
+      && isLoopbackHostname(url.hostname);
   } catch {
     return false;
   }
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
 }

@@ -1,3 +1,4 @@
+import { cloneJson } from "../../core/json-snapshot";
 import { newId } from "../../core/ids";
 import { FrozenProviderSnapshot, ReviewOutcome, ReviewResultSummary, ReviewPolicy } from "../../core/programming-contracts";
 import { REVIEW_READ_ONLY_TOOLS, ReviewRunInput, ReviewServicePort } from "./contracts";
@@ -40,7 +41,7 @@ export class ReviewService implements ReviewServicePort {
     if (input.execute) output = await input.execute({
       allowedToolNames: REVIEW_READ_ONLY_TOOLS,
       evidence: input.evidence.map((item) => ({ ...item, relativePaths: item.relativePaths ? [...item.relativePaths] : undefined })),
-      frozenProvider: clone(frozen),
+      frozenProvider: cloneJson(frozen),
     });
     if (!output) {
       return this.store({ ...base, outcome: "UNPROVEN", stoppedReason: "缺少只读审查执行器；只生成结构化未证明结果。" });
@@ -56,12 +57,12 @@ export class ReviewService implements ReviewServicePort {
     });
   }
 
-  list(): ReviewResultSummary[] { return this.results.map(clone); }
-  latest(): ReviewResultSummary | undefined { return this.results.at(-1) ? clone(this.results.at(-1)!) : undefined; }
+  list(): ReviewResultSummary[] { return this.results.map(cloneJson); }
+  latest(): ReviewResultSummary | undefined { return this.results.at(-1) ? cloneJson(this.results.at(-1)!) : undefined; }
 
   private store(result: ReviewResultSummary): ReviewResultSummary {
-    this.results.push(clone(result));
-    return clone(result);
+    this.results.push(cloneJson(result));
+    return cloneJson(result);
   }
 }
 
@@ -79,5 +80,3 @@ function parseReview(text: string): { outcome: ReviewOutcome; findings: string[]
 }
 
 function stripLabel(line: string): string { return line.replace(/^[^:：]+[:：]\s*/u, "").slice(0, 2000); }
-
-function clone<T>(value: T): T { return JSON.parse(JSON.stringify(value)) as T; }

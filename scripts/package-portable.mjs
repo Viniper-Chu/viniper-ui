@@ -1,8 +1,9 @@
-import { spawnSync } from "node:child_process";
-import { access, cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { prepareCheckoutOutputs } from "./lib/build-checkout.mjs";
+import { createPortableZip, safeReset, safeRemoveFile } from "./lib/package-artifacts.mjs";
+import { access, cp, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { stageLegacyUi } from "./stage-legacy-ui.mjs";
+import { requireHarnessBuild, stageLegacyUi } from "./stage-legacy-ui.mjs";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const codexRoot = resolve(repositoryRoot, "codex");
@@ -18,6 +19,8 @@ if (process.platform !== "win32" || process.arch !== "x64") {
   throw new Error(`Windows portable 只允许在 win32/x64 构建；当前为 ${process.platform}/${process.arch}。`);
 }
 
+await prepareCheckoutOutputs(process.argv.includes("--build"));
+
 await safeReset(stageRoot, residueRoot);
 await mkdir(stageRoot, { recursive: true });
 await mkdir(outputRoot, { recursive: true });
@@ -26,7 +29,7 @@ await safeRemoveFile(zipPath, outputRoot);
 
 const electronDistribution = join(repositoryRoot, "node_modules", "electron", "dist");
 await access(join(electronDistribution, "electron.exe"));
-await access(join(repositoryRoot, "dist", "src", "platform", "desktop", "main.js"));
+await requireHarnessBuild(repositoryRoot);
 
 await cp(electronDistribution, stagePortable, { recursive: true });
 await rename(join(stagePortable, "electron.exe"), join(stagePortable, "Viniper workstation.exe"));
@@ -66,18 +69,7 @@ await writeFile(join(applicationRoot, "portable-manifest.json"), `${JSON.stringi
 }, null, 2)}\n`, "utf8");
 
 await cp(stagePortable, finalPortable, { recursive: true });
-const archive = spawnSync("tar.exe", [
-  "-a", "-c", "-f", zipPath,
-  "-C", outputRoot,
-  portableFolderName,
-], {
-  cwd: repositoryRoot,
-  encoding: "utf8",
-  windowsHide: true,
-});
-if (archive.status !== 0) {
-  throw new Error(`便携压缩包创建失败：${archive.stderr || archive.stdout || "tar.exe 未提供详情"}`);
-}
+createPortableZip(zipPath, outputRoot, portableFolderName, "便携压缩包创建失败");
 
 await safeReset(stageRoot, residueRoot);
 process.stdout.write(`${JSON.stringify({
@@ -86,19 +78,3 @@ process.stdout.write(`${JSON.stringify({
   application: join(finalPortable, "resources", "app"),
   archive: zipPath,
 })}\n`);
-
-async function safeReset(target, expectedParent) {
-  assertDirectChild(target, expectedParent);
-  await rm(target, { recursive: true, force: true });
-}
-
-async function safeRemoveFile(target, expectedParent) {
-  assertDirectChild(target, expectedParent);
-  await rm(target, { force: true });
-}
-
-function assertDirectChild(target, expectedParent) {
-  if (resolve(dirname(target)) !== resolve(expectedParent)) {
-    throw new Error(`拒绝清理非预期路径：${target}`);
-  }
-}

@@ -1,5 +1,10 @@
+import { SerialOperations } from "../../core/serial-operations";
+import { errorMessage } from "../../core/runtime-error-contracts";
+import { DEFAULT_AGENT_ENGINE, type AgentEngineId } from "../../core/agent-engine-contracts";
+import { runIdFromEventPayload } from "../../core/runtime-event-identity";
 import type { DiagnosticEntry } from "../../core/cp7-contracts";
-import { copyFile, mkdir, readFile, readdir, rename, rm } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, copyFile, mkdir, readFile, readdir, rename, rm, stat } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join, relative } from "node:path";
 import { CoordinationEnvelope } from "../../core/coordination-contracts";
@@ -17,7 +22,9 @@ import {
   ProviderSettingsPersistence,
   RuntimePersistence,
   RuntimeCommitReceipt,
-  Phase8Cp3Persistence,
+  SessionCatalogChange,
+  StoredCatalogIdentity,
+  MemoryPersistence, RoutingPersistence, CompactionPersistence, ProjectIndexPersistence,
   ArtifactPersistence,
   SchedulerPersistence,
   SecretReferencePersistence,
@@ -31,10 +38,10 @@ import { RunUsageSnapshot } from "../../core/telemetry-contracts";
 import { WorkspaceSnapshot } from "../../core/programming-contracts";
 import { MemoryEntry } from "../../core/memory-contracts";
 import { ContextSummaryGeneration } from "../../core/compaction-contracts";
-import { ProjectIndexSnapshot } from "../../core/project-index-contracts";
+import { StoredProjectIndexSnapshot } from "../../core/project-index-contracts";
 import { RoutingSnapshot } from "../../core/routing-contracts";
-import { ManagedArtifactRecord } from "../../core/artifact-contracts";
-import { FileStore } from "./file-store";
+import { artifactExpiresAt, type ManagedArtifactRecord } from "../../core/artifact-contracts";
+import { FileStore, legacyStoreFiles } from "./file-store";
 import { LocalModelRecord } from "../../core/local-model-contracts";
 
 export type MigrationFailurePoint = "after-copy" | "after-import";
@@ -59,20 +66,6 @@ interface LegacyData {
 }
 
 const STORAGE_SCHEMA_VERSION = 2;
-const LEGACY_RELATIVE_PATHS = [
-  "sessions.json",
-  "events.ndjson",
-  "coordination.ndjson",
-  "usage.ndjson",
-  "schedules.json",
-  "schedule-history.ndjson",
-  "extensions.json",
-  "secret-references.json",
-  "provider-settings.json",
-  "trusted-projects.json",
-  "workspaces/records.json",
-] as const;
-
 export class SQLiteStoreError extends Error {}
 
 /**
@@ -82,12 +75,14 @@ export class SQLiteStoreError extends Error {}
  */
 export class SQLiteStore implements RuntimePersistence, CoordinationPersistence, TelemetryPersistence,
   SchedulerPersistence, ExtensionPersistence, SecretReferencePersistence, ProviderSettingsPersistence,
-  PermissionAccessPersistence, WorkspacePersistence, Phase8Cp3Persistence, ArtifactPersistence, LocalModelPersistence {
+  PermissionAccessPersistence, WorkspacePersistence, MemoryPersistence, RoutingPersistence, CompactionPersistence, ProjectIndexPersistence, ArtifactPersistence, LocalModelPersistence {
   readonly databasePath: string;
   readonly rollbackRoot: string;
   private readonly stagePath: string;
   private database?: DatabaseSync;
-  private initialized = false;
+  private readonly connectionChanges = new SerialOperations();
+
+  readonly eventSnapshotScope = "owner" as const;
 
   constructor(
     private readonly rootDir: string,
@@ -98,34 +93,27 @@ export class SQLiteStore implements RuntimePersistence, CoordinationPersistence,
     this.rollbackRoot = join(rootDir, "migration-rollback");
   }
 
-  async initialize(): Promise<void> {
-    if (this.initialized) return;
-    await mkdir(this.rootDir, { recursive: true });
-    if (await fileExists(this.databasePath)) {
-      await removeIfExists(this.stagePath);
+  initialize(): Promise<void> {
+    return this.connectionChanges.run(async () => {
+      if (this.database) return;
+      await mkdir(this.rootDir, { recursive: true });
+      if (await fileExists(this.databasePath)) {
+        await removeIfExists(this.stagePath);
+      } else {
+        const legacyPaths = await existingLegacyPaths(this.rootDir);
+        if (legacyPaths.length) await this.migrateLegacy(legacyPaths);
+      }
       this.database = openDatabase(this.databasePath);
-      ensureSchema(this.database);
-      this.initialized = true;
-      return;
-    }
-
-    const legacyPaths = await existingLegacyPaths(this.rootDir);
-    if (legacyPaths.length > 0) {
-      await this.migrateLegacy(legacyPaths);
-      return;
-    }
-
-    this.database = openDatabase(this.databasePath);
-    ensureSchema(this.database);
-    this.initialized = true;
+    });
   }
 
-  async close(): Promise<void> {
-    if (!this.database) return;
-    try { this.database.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch {}
-    this.database.close();
-    this.database = undefined;
-    this.initialized = false;
+  close(): Promise<void> {
+    return this.connectionChanges.run(() => {
+      if (!this.database) return;
+      try { this.database.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch {}
+      this.database.close();
+      this.database = undefined;
+    });
   }
 
   async load(): Promise<{ application: PersistedApplication; events: RuntimeEvent[] } | null> {
@@ -148,28 +136,14 @@ export class SQLiteStore implements RuntimePersistence, CoordinationPersistence,
       } as PersistedSessionSnapshot;
     });
     const state = database.prepare("SELECT active_session_id FROM app_state WHERE id = 1").get() as DatabaseRow | undefined;
-    if (!state || typeof state.active_session_id !== "string" || !state.active_session_id) {
-      throw new SQLiteStoreError("STORAGE_CORRUPT: app_state.active_session_id is missing");
-    }
     const sessionEngines = new Map(sessions.map((session) => [session.id, session.engineId === "claude-code" ? "claude-code" as const : "viniper" as const]));
     const events = (database.prepare("SELECT sequence_no, id, engine_id, session_id, run_id, item_id, type, timestamp, payload_json FROM events ORDER BY sequence_no").all() as DatabaseRow[])
-      .map((row) => ({
-        sequence: numberValue(row.sequence_no),
-        id: stringValue(row.id),
-        engineId: row.engine_id === "claude-code" ? "claude-code" as const : sessionEngines.get(stringValue(row.session_id)) ?? "viniper" as const,
-        sessionId: stringValue(row.session_id),
-        threadId: stringValue(row.session_id),
-        ...(typeof row.run_id === "string" && row.run_id ? { turnId: row.run_id } : {}),
-        ...(typeof row.item_id === "string" && row.item_id ? { itemId: row.item_id } : {}),
-        type: row.type as RuntimeEvent["type"],
-        timestamp: numberValue(row.timestamp),
-        payload: parseJson(row.payload_json, "events.payload_json"),
-      }));
+      .map(row => eventFromRow(row, sessionEngines.get(stringValue(row.session_id))));
     return {
       application: {
         schemaVersion: 3,
         productVersion: PRODUCT_VERSION,
-        activeSessionId: stringValue(state.active_session_id),
+        activeSessionId: activeSessionIdFrom(state),
         sessions,
       },
       events,
@@ -184,14 +158,24 @@ export class SQLiteStore implements RuntimePersistence, CoordinationPersistence,
       for (const row of existing) {
         const sessionId = stringValue(row.session_id);
         if (keep.has(sessionId)) continue;
-        database.prepare("DELETE FROM coordination WHERE source_session_id = ? OR target_session_id = ?").run(sessionId, sessionId);
-        database.prepare("DELETE FROM usage WHERE session_id = ?").run(sessionId);
-        database.prepare("DELETE FROM recovery_checkpoints WHERE session_id = ?").run(sessionId);
-        database.prepare("DELETE FROM sessions WHERE session_id = ?").run(sessionId);
+        deleteSessionData(database, sessionId);
       }
-      database.prepare("INSERT INTO app_state (id, product_version, active_session_id) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET product_version = excluded.product_version, active_session_id = excluded.active_session_id")
-        .run(application.productVersion, application.activeSessionId);
-      for (const session of application.sessions) saveSession(database, session);
+      saveApplication(database, application);
+    });
+  }
+
+  async readCatalogIdentity(): Promise<StoredCatalogIdentity | null> {
+    const rows = this.requiredDatabase().prepare(
+      "SELECT session_id, active_session_id FROM sessions LEFT JOIN app_state ON app_state.id = 1"
+    ).all() as DatabaseRow[];
+    return rows.length ? {activeSessionId: activeSessionIdFrom(rows[0]), sessionIds: rows.map(row => stringValue(row.session_id))} : null;
+  }
+
+  async commitCatalog(change: SessionCatalogChange): Promise<void> {
+    const database = this.requiredDatabase();
+    inTransaction(database, () => {
+      for (const id of change.removed) deleteSessionData(database, id);
+      saveApplication(database, { ...change, sessions: change.added });
     });
   }
 
@@ -206,11 +190,10 @@ export class SQLiteStore implements RuntimePersistence, CoordinationPersistence,
   async commitEvent(event: RuntimeEvent, application: PersistedApplication): Promise<RuntimeCommitReceipt> {
     const database = this.requiredDatabase();
     return inTransaction(database, () => {
-      const existing = database.prepare("SELECT sequence_no, engine_id, session_id, run_id, item_id, type, timestamp, payload_json FROM events WHERE id = ?").get(event.id) as DatabaseRow | undefined;
-      if (existing) return { event: eventFromRow(event.id, existing), duplicate: true };
+      const existing = storedEvent(database, event.id);
+      if (existing) return { event: existing, duplicate: true };
       const committed = insertEvent(database, event);
-      database.prepare("INSERT INTO app_state (id, product_version, active_session_id) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET product_version = excluded.product_version, active_session_id = excluded.active_session_id")
-        .run(application.productVersion, application.activeSessionId);
+      saveActiveSession(database, application);
       for (const session of application.sessions) {
         if (session.id === committed.sessionId) {
           saveSession(database, { ...session, replayCursor: committed.sequence ?? session.replayCursor });
@@ -223,11 +206,15 @@ export class SQLiteStore implements RuntimePersistence, CoordinationPersistence,
     });
   }
 
+  async readCommittedEvent(id: string): Promise<RuntimeEvent | undefined> {
+    return storedEvent(this.requiredDatabase(), id);
+  }
+
   async commitDeltaEvent(event: RuntimeEvent): Promise<RuntimeCommitReceipt> {
     const database = this.requiredDatabase();
     return inTransaction(database, () => {
-      const existing = database.prepare("SELECT sequence_no, engine_id, session_id, run_id, item_id, type, timestamp, payload_json FROM events WHERE id = ?").get(event.id) as DatabaseRow | undefined;
-      if (existing) return { event: eventFromRow(event.id, existing), duplicate: true };
+      const existing = storedEvent(database, event.id);
+      if (existing) return { event: existing, duplicate: true };
       const committed = insertEvent(database, event);
       updateRunProjection(database, committed);
       return { event: committed, duplicate: false };
@@ -239,11 +226,12 @@ export class SQLiteStore implements RuntimePersistence, CoordinationPersistence,
       .map((row) => parseJson<MemoryEntry>(row.payload_json, "memory_entries.payload_json"));
   }
 
-  async saveMemoryEntries(entries: MemoryEntry[]): Promise<void> {
+  async upsertMemoryEntries(entries: MemoryEntry[]): Promise<void> {
     const database = this.requiredDatabase();
     inTransaction(database, () => {
-      database.exec("DELETE FROM memory_entries");
-      const statement = database.prepare("INSERT INTO memory_entries (id, scope, status, payload_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)");
+      const statement = database.prepare(`INSERT INTO memory_entries (id, scope, status, payload_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET status = excluded.status,
+        payload_json = excluded.payload_json, updated_at = excluded.updated_at`);
       for (const entry of entries) statement.run(entry.id, entry.scope, entry.status, JSON.stringify(entry), entry.createdAt, entry.updatedAt);
     });
   }
@@ -269,12 +257,14 @@ export class SQLiteStore implements RuntimePersistence, CoordinationPersistence,
       .run(generation.id, generation.sessionId, generation.createdAt, JSON.stringify(generation));
   }
 
-  async loadProjectIndexSnapshots(): Promise<ProjectIndexSnapshot[]> {
-    return this.rows("SELECT payload_json FROM project_index_snapshots ORDER BY revision")
-      .map((row) => parseJson<ProjectIndexSnapshot>(row.payload_json, "project_index_snapshots.payload_json"));
+  async loadLatestProjectIndexSnapshot(): Promise<StoredProjectIndexSnapshot | null> {
+    const row = this.requiredDatabase().prepare(
+      "SELECT payload_json FROM project_index_snapshots ORDER BY revision DESC, rowid DESC LIMIT 1",
+    ).get();
+    return row ? parseJson<StoredProjectIndexSnapshot>(row.payload_json, "project_index_snapshots.payload_json") : null;
   }
 
-  async saveProjectIndexSnapshot(snapshot: ProjectIndexSnapshot): Promise<void> {
+  async saveProjectIndexSnapshot(snapshot: StoredProjectIndexSnapshot): Promise<void> {
     const id = snapshot.projectRoot ?? "disabled";
     this.requiredDatabase().prepare("INSERT INTO project_index_snapshots (id, project_root, revision, payload_json) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_root = excluded.project_root, revision = excluded.revision, payload_json = excluded.payload_json")
       .run(id, snapshot.projectRoot ?? null, snapshot.revision, JSON.stringify(snapshot));
@@ -304,31 +294,39 @@ export class SQLiteStore implements RuntimePersistence, CoordinationPersistence,
     });
   }
 
-  async loadSchedules(): Promise<{ definitions: ScheduleDefinition[]; history: ScheduleHistoryRecord[] }> {
+  async loadSchedules(recentPerSchedule?: number): Promise<{ definitions: ScheduleDefinition[]; history: ScheduleHistoryRecord[] }> {
+    const database = this.requiredDatabase();
+    if (recentPerSchedule !== undefined && (!Number.isSafeInteger(recentPerSchedule) || recentPerSchedule < 0))
+      throw new RangeError("Schedule history limit must be a non-negative integer.");
+    const history = recentPerSchedule === undefined
+      ? this.rows("SELECT payload_json FROM schedule_history ORDER BY sequence_no")
+      : database.prepare(`SELECT payload_json FROM schedule_history WHERE sequence_no IN (
+          SELECT sequence_no FROM (
+            SELECT sequence_no, ROW_NUMBER() OVER (PARTITION BY schedule_id ORDER BY sequence_no DESC) AS position
+            FROM schedule_history
+          ) WHERE position <= ?
+        ) ORDER BY sequence_no`).all(recentPerSchedule) as DatabaseRow[];
     return {
-      definitions: this.rows("SELECT payload_json FROM schedules ORDER BY created_at").map((row) => parseJson<ScheduleDefinition>(row.payload_json, "schedules.payload_json")),
-      history: this.rows("SELECT payload_json FROM schedule_history ORDER BY sequence_no").map((row) => parseJson<ScheduleHistoryRecord>(row.payload_json, "schedule_history.payload_json")),
+      definitions: this.rows("SELECT payload_json FROM schedules ORDER BY created_at").map(row => parseJson<ScheduleDefinition>(row.payload_json, "schedules.payload_json")),
+      history: history.map(row => parseJson<ScheduleHistoryRecord>(row.payload_json, "schedule_history.payload_json")),
     };
   }
 
-  async saveSchedules(definitions: ScheduleDefinition[]): Promise<void> {
-    const database = this.requiredDatabase();
-    inTransaction(database, () => {
-      database.exec("DELETE FROM schedules");
-      for (const definition of definitions) insertSchedule(database, definition);
-    });
+  async loadScheduleOccurrence(id: string): Promise<ScheduleHistoryRecord | undefined> {
+    const row = this.requiredDatabase().prepare("SELECT payload_json FROM schedule_history WHERE id = ?").get(id);
+    return row && parseJson<ScheduleHistoryRecord>(row.payload_json, "schedule_history.payload_json");
   }
 
-  async appendScheduleHistory(record: ScheduleHistoryRecord): Promise<void> {
+  async commitScheduleChanges(definitions: ScheduleDefinition[], records: ScheduleHistoryRecord[]): Promise<void> {
     const database = this.requiredDatabase();
     inTransaction(database, () => {
-      insertScheduleHistory(database, record);
+      for (const definition of definitions) insertSchedule(database, definition);
+      for (const record of records) insertScheduleHistory(database, record);
     });
   }
 
   async loadExtensionMetadata(): Promise<PersistedExtensionMetadata> {
-    const row = this.requiredDatabase().prepare("SELECT payload_json FROM extension_metadata WHERE id = 1").get() as DatabaseRow | undefined;
-    return row ? parseJson<PersistedExtensionMetadata>(row.payload_json, "extension_metadata.payload_json") : { enabledSkillsBySession: {} };
+    return readExtensionMetadata(this.requiredDatabase());
   }
 
   async saveExtensionMetadata(metadata: PersistedExtensionMetadata): Promise<void> {
@@ -336,6 +334,11 @@ export class SQLiteStore implements RuntimePersistence, CoordinationPersistence,
     inTransaction(database, () => {
       insertExtensionMetadata(database, metadata);
     });
+  }
+
+  async updateExtensionMetadata(update: (current: PersistedExtensionMetadata) => PersistedExtensionMetadata): Promise<void> {
+    const database = this.requiredDatabase();
+    inTransaction(database, () => insertExtensionMetadata(database, update(readExtensionMetadata(database))));
   }
 
   async loadSecretReferences(): Promise<SecretReference[]> {
@@ -463,7 +466,7 @@ export class SQLiteStore implements RuntimePersistence, CoordinationPersistence,
   }
 
   private requiredDatabase(): DatabaseSync {
-    if (!this.database || !this.initialized) throw new SQLiteStoreError("SQLiteStore 尚未初始化。");
+    if (!this.database) throw new SQLiteStoreError("SQLiteStore 尚未初始化。");
     return this.database;
   }
 
@@ -479,7 +482,6 @@ export class SQLiteStore implements RuntimePersistence, CoordinationPersistence,
     let preserveStage = false;
     try {
       stage = openDatabase(this.stagePath, false);
-      ensureSchema(stage);
       inTransaction(stage, () => {
         if (legacy.application) saveApplication(stage!, legacy.application);
         for (const event of legacy.events) insertEvent(stage!, event);
@@ -501,9 +503,6 @@ export class SQLiteStore implements RuntimePersistence, CoordinationPersistence,
         throw new SQLiteStoreError("MIGRATION_INTERRUPTED: staged database retained for startup recovery");
       }
       await rename(this.stagePath, this.databasePath);
-      this.database = openDatabase(this.databasePath);
-      ensureSchema(this.database);
-      this.initialized = true;
     } catch (error) {
       stage?.close();
       if (!preserveStage) await removeIfExists(this.stagePath);
@@ -514,13 +513,19 @@ export class SQLiteStore implements RuntimePersistence, CoordinationPersistence,
 
 function openDatabase(path: string, enableWal = true): DatabaseSync {
   const database = new DatabaseSync(path, { timeout: 2500 });
-  database.exec("PRAGMA foreign_keys = ON");
-  if (enableWal) {
-    try {
-      database.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
-    } catch {}
+  try {
+    database.exec("PRAGMA foreign_keys = ON");
+    if (enableWal) {
+      try {
+        database.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+      } catch {}
+    }
+    ensureSchema(database);
+    return database;
+  } catch (error) {
+    database.close();
+    throw error;
   }
-  return database;
 }
 
 function ensureSchema(database: DatabaseSync): void {
@@ -628,6 +633,7 @@ function ensureSchema(database: DatabaseSync): void {
       status TEXT NOT NULL,
       payload_json TEXT NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS schedule_history_owner_sequence ON schedule_history(schedule_id, sequence_no DESC);
     CREATE TABLE IF NOT EXISTS usage (
       sequence_no INTEGER PRIMARY KEY AUTOINCREMENT,
       run_id TEXT NOT NULL UNIQUE,
@@ -719,6 +725,7 @@ function ensureSchema(database: DatabaseSync): void {
       revision INTEGER NOT NULL,
       payload_json TEXT NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS project_index_by_revision ON project_index_snapshots(revision);
     INSERT INTO schema_meta (key, value) VALUES ('storage_schema_version', '2')
       ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     INSERT INTO schema_meta (key, value) VALUES ('migration_status', 'ready')
@@ -729,9 +736,27 @@ function ensureSchema(database: DatabaseSync): void {
   if (existingVersion < STORAGE_SCHEMA_VERSION) database.exec(`PRAGMA user_version = ${STORAGE_SCHEMA_VERSION}`);
 }
 
-function saveApplication(database: DatabaseSync, application: PersistedApplication): void {
+function deleteSessionData(database: DatabaseSync, id: string): void {
+  database.prepare("DELETE FROM coordination WHERE source_session_id = ? OR target_session_id = ?").run(id, id);
+  database.prepare("DELETE FROM usage WHERE session_id = ?").run(id);
+  database.prepare("DELETE FROM recovery_checkpoints WHERE session_id = ?").run(id);
+  database.prepare("DELETE FROM sessions WHERE session_id = ?").run(id);
+}
+
+function activeSessionIdFrom(row?: DatabaseRow): string {
+  if (!row || typeof row.active_session_id !== "string" || !row.active_session_id) {
+    throw new SQLiteStoreError("STORAGE_CORRUPT: app_state.active_session_id is missing");
+  }
+  return row.active_session_id;
+}
+
+function saveActiveSession(database: DatabaseSync, application: Pick<PersistedApplication, "productVersion" | "activeSessionId">): void {
   database.prepare("INSERT INTO app_state (id, product_version, active_session_id) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET product_version = excluded.product_version, active_session_id = excluded.active_session_id")
     .run(application.productVersion, application.activeSessionId);
+}
+
+function saveApplication(database: DatabaseSync, application: Omit<PersistedApplication, "schemaVersion">): void {
+  saveActiveSession(database, application);
   for (const session of application.sessions) saveSession(database, session);
 }
 
@@ -791,11 +816,13 @@ function saveSession(database: DatabaseSync, session: PersistedSessionSnapshot):
 }
 
 function insertEvent(database: DatabaseSync, event: RuntimeEvent): RuntimeEvent {
-  if (!sessionExists(database, event.sessionId)) {
-    throw new SQLiteStoreError(`DATA_REFERENCE_MISSING: event ${event.id} references session ${event.sessionId}`);
-  }
-  const turnId = event.turnId ?? runIdFromPayload(event.payload);
-  const engineId = event.engineId ?? "viniper";
+  // Live events already carry their engine. Decode historical session JSON only
+  // for untagged writes, keeping token streaming on the indexed presence check.
+  const engineId = event.engineId === undefined
+    ? storedSessionEngine(database, event.sessionId)
+    : sessionExists(database, event.sessionId) ? event.engineId : undefined;
+  if (!engineId) throw new SQLiteStoreError(`DATA_REFERENCE_MISSING: event ${event.id} references session ${event.sessionId}`);
+  const turnId = event.turnId ?? runIdFromEventPayload(event.payload) ?? null;
   const result = database.prepare("INSERT INTO events (id, engine_id, session_id, run_id, item_id, type, timestamp, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
     .run(event.id, engineId, event.sessionId, turnId, event.itemId ?? null, event.type, event.timestamp, JSON.stringify(event.payload));
   return { ...event, engineId, threadId: event.threadId ?? event.sessionId, ...(turnId ? { turnId } : {}), sequence: Number(result.lastInsertRowid) };
@@ -822,13 +849,26 @@ function insertSchedule(database: DatabaseSync, definition: ScheduleDefinition):
   if (!inactiveHistory && definition.target.kind === "existing-session" && !sessionExists(database, definition.target.sessionId)) {
     throw new SQLiteStoreError(`DATA_REFERENCE_MISSING: schedule ${definition.id} references session ${definition.target.sessionId}`);
   }
-  database.prepare("INSERT INTO schedules (id, name, enabled, created_at, updated_at, payload_json) VALUES (?, ?, ?, ?, ?, ?)")
+  database.prepare(`INSERT INTO schedules (id, name, enabled, created_at, updated_at, payload_json) VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET name = excluded.name, enabled = excluded.enabled,
+    updated_at = excluded.updated_at, payload_json = excluded.payload_json`)
     .run(definition.id, definition.name, definition.enabled ? 1 : 0, definition.createdAt, definition.updatedAt, JSON.stringify(definition));
 }
 
 function insertScheduleHistory(database: DatabaseSync, record: ScheduleHistoryRecord): void {
-  database.prepare("INSERT INTO schedule_history (id, schedule_id, session_id, triggered_at, status, payload_json) VALUES (?, ?, ?, ?, ?, ?)")
+  const result = database.prepare(`INSERT INTO schedule_history (id, schedule_id, session_id, triggered_at, status, payload_json)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET session_id = excluded.session_id, triggered_at = excluded.triggered_at,
+      status = excluded.status, payload_json = excluded.payload_json
+    WHERE schedule_history.schedule_id = excluded.schedule_id AND schedule_history.status = 'unknown'
+      AND excluded.status IN ('accepted', 'failed')`)
     .run(record.id, record.scheduleId, record.sessionId ?? null, record.triggeredAt, record.status, JSON.stringify(record));
+  if (!result.changes) throw new SQLiteStoreError("Schedule receipt already belongs to a different or completed occurrence.");
+}
+
+function readExtensionMetadata(database: DatabaseSync): PersistedExtensionMetadata {
+  const row = database.prepare("SELECT payload_json FROM extension_metadata WHERE id = 1").get() as DatabaseRow | undefined;
+  return row ? parseJson<PersistedExtensionMetadata>(row.payload_json, "extension_metadata.payload_json") : { enabledSkillsBySession: {} };
 }
 
 function insertExtensionMetadata(database: DatabaseSync, metadata: PersistedExtensionMetadata): void {
@@ -870,28 +910,35 @@ function insertArtifact(database: DatabaseSync, record: ManagedArtifactRecord): 
     record.state,
     record.sizeBytes,
     record.createdAt,
-    record.retention === "never" ? null : record.createdAt + retentionMs(record.retention),
+    artifactExpiresAt(record),
     JSON.stringify(record),
   );
 }
 
-function retentionMs(retention: ManagedArtifactRecord["retention"]): number {
-  return retention === "7d" ? 7 * 24 * 60 * 60 * 1000 : retention === "30d" ? 30 * 24 * 60 * 60 * 1000 : 90 * 24 * 60 * 60 * 1000;
-}
-
 function updateRunProjection(database: DatabaseSync, event: RuntimeEvent): void {
-  const runId = event.turnId ?? runIdFromPayload(event.payload);
+  const runId = event.turnId ?? runIdFromEventPayload(event.payload);
   if (!runId) return;
   const status = event.type === "run.completed" ? "completed" : event.type === "run.cancelled" ? "cancelled" : event.type === "run.failed" ? "failed" : "running";
   database.prepare("INSERT INTO runs (run_id, session_id, status, updated_at, payload_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at, payload_json = excluded.payload_json")
     .run(runId, event.sessionId, status, event.timestamp, JSON.stringify({ runId, sessionId: event.sessionId, status, eventType: event.type }));
 }
 
-function eventFromRow(id: string, row: DatabaseRow): RuntimeEvent {
+function storedSessionEngine(database: DatabaseSync, id: string): AgentEngineId | undefined {
+  const row = database.prepare("SELECT json_extract(payload_json, '$.engineId') AS owner FROM sessions WHERE session_id = ?").get(id);
+  return row && (row.owner === "claude-code" ? "claude-code" : DEFAULT_AGENT_ENGINE);
+}
+
+function storedEvent(database: DatabaseSync, id: string): RuntimeEvent | undefined {
+  const row = database.prepare("SELECT * FROM events WHERE id = ?").get(id) as DatabaseRow | undefined;
+  if (!row) return undefined;
+  return eventFromRow(row, row.engine_id === "claude-code" ? "claude-code" : storedSessionEngine(database, stringValue(row.session_id)));
+}
+
+function eventFromRow(row: DatabaseRow, sessionEngine: AgentEngineId = DEFAULT_AGENT_ENGINE): RuntimeEvent {
   return {
-    id,
+    id: stringValue(row.id),
     sequence: numberValue(row.sequence_no),
-    engineId: row.engine_id === "claude-code" ? "claude-code" : "viniper",
+    engineId: row.engine_id === "claude-code" ? "claude-code" : sessionEngine,
     sessionId: stringValue(row.session_id),
     threadId: stringValue(row.session_id),
     ...(typeof row.run_id === "string" && row.run_id ? { turnId: row.run_id } : {}),
@@ -906,12 +953,6 @@ function ensureColumn(database: DatabaseSync, table: string, column: string, def
   const columns = database.prepare(`PRAGMA table_info(${table})`).all() as DatabaseRow[];
   if (columns.some((row) => row.name === column)) return;
   database.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
-}
-
-function runIdFromPayload(payload: unknown): string | null {
-  if (!payload || typeof payload !== "object") return null;
-  const value = (payload as Record<string, unknown>).runId;
-  return typeof value === "string" && value ? value : null;
 }
 
 function sessionExists(database: DatabaseSync, sessionId: string): boolean {
@@ -934,7 +975,7 @@ function parseJson<T = unknown>(value: unknown, source: string): T {
   try {
     return JSON.parse(value) as T;
   } catch (error) {
-    throw new SQLiteStoreError(`STORAGE_CORRUPT: ${source}: ${error instanceof Error ? error.message : String(error)}`);
+    throw new SQLiteStoreError(`STORAGE_CORRUPT: ${source}: ${errorMessage(error)}`);
   }
 }
 
@@ -978,9 +1019,11 @@ function rejectSecretFields(value: unknown): void {
 
 async function readLegacyData(rootDir: string): Promise<LegacyData> {
   const legacy = new FileStore(rootDir);
-  const workspacePath = join(rootDir, "workspaces", "records.json");
+  const workspacePath = join(rootDir, legacyStoreFiles.workspaces);
   const loaded = await legacy.load();
-  const events = loaded?.events ?? await readLegacyNdjson<RuntimeEvent>(join(rootDir, "events.ndjson"));
+  const events = loaded?.events ?? await legacy.loadEvents().catch(error => {
+    throw new SQLiteStoreError(`MIGRATION_INVALID: ${relative(process.cwd(), legacy.eventJournalPath)}: ${errorMessage(error)}`);
+  });
   return {
     application: loaded?.application ?? null,
     events,
@@ -995,29 +1038,17 @@ async function readLegacyData(rootDir: string): Promise<LegacyData> {
   };
 }
 
-async function readLegacyNdjson<T>(path: string): Promise<T[]> {
-  if (!(await fileExists(path))) return [];
-  try {
-    return (await readFile(path, "utf8"))
-      .split(/\r?\n/u)
-      .filter(Boolean)
-      .map((line) => JSON.parse(line) as T);
-  } catch (error) {
-    throw new SQLiteStoreError(`MIGRATION_INVALID: ${relative(process.cwd(), path)}: ${error instanceof Error ? error.message : String(error)}`);
-  }
-}
-
 async function parseLegacyWorkspaces(path: string): Promise<WorkspaceSnapshot[]> {
   try {
     return JSON.parse(await readFile(path, "utf8")) as WorkspaceSnapshot[];
   } catch (error) {
-    throw new SQLiteStoreError(`MIGRATION_INVALID: workspaces/records.json: ${error instanceof Error ? error.message : String(error)}`);
+    throw new SQLiteStoreError(`MIGRATION_INVALID: ${legacyStoreFiles.workspaces}: ${errorMessage(error)}`);
   }
 }
 
 async function existingLegacyPaths(rootDir: string): Promise<string[]> {
   const paths: string[] = [];
-  for (const relativePath of LEGACY_RELATIVE_PATHS) {
+  for (const relativePath of Object.values(legacyStoreFiles)) {
     if (await fileExists(join(rootDir, relativePath))) paths.push(relativePath);
   }
   return paths;
@@ -1041,7 +1072,9 @@ async function createRollbackCopy(rootDir: string, rollbackRoot: string, relativ
 
 async function fileExists(path: string): Promise<boolean> {
   try {
-    await readFile(path);
+    const info = await stat(path);
+    if (!info.isFile()) throw new SQLiteStoreError(`Expected a regular storage file: ${path}`);
+    await access(path, constants.R_OK);
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;

@@ -1,13 +1,17 @@
+import { cloneJson } from "../../core/json-snapshot";
 import {
   ActivityRecord,
   AgentMessage,
   CachePlan,
+  PersistedSessionSnapshot,
   RuntimeEvent,
   RuntimeItemKind,
   RuntimeItemSnapshot,
   SessionSnapshot,
 } from "../../core/contracts";
 import { ProviderHistoryEntry } from "../../core/provider-contracts";
+import type { RuntimeCommitReceipt } from "../../core/ports";
+import { normalizeRuntimeEvent } from "../../core/runtime-event-identity";
 import { sessionAgentEngine } from "../../core/agent-engine-contracts";
 
 function findMessage(session: SessionSnapshot, messageId: string): AgentMessage | undefined {
@@ -18,10 +22,37 @@ function findActivity(session: SessionSnapshot, activityId: string): ActivityRec
   return session.activities.find((activity) => activity.id === activityId);
 }
 
-export function applyRuntimeEvent<TPayload>(session: SessionSnapshot, event: RuntimeEvent<TPayload>): void {
-  if (session.events.some((existing) => existing.id === event.id)) return;
-  if (event.sequence !== undefined && event.sequence <= (session.replayCursor ?? 0)) return;
-  session.events.push(event as RuntimeEvent);
+/** The per-session journal array belongs to the caller's restore pass. */
+export function restoreSessionJournal(snapshot: PersistedSessionSnapshot, journal: RuntimeEvent[]): SessionSnapshot {
+  journal.sort((left, right) => (left.sequence ?? 0) - (right.sequence ?? 0));
+  const engineId = sessionAgentEngine(snapshot.engineId);
+  // Legacy snapshots already contain every change in their journal.
+  const cursor = snapshot.replayCursor ?? Math.max(0, journal.at(-1)?.sequence ?? 0);
+  const session: SessionSnapshot = { ...snapshot, engineId, items: snapshot.items ?? [], events: [], replayCursor: cursor };
+  let knownIds: Set<string> | undefined;
+  for (const raw of journal) {
+    const event = normalizeRuntimeEvent(raw, engineId, session.id);
+    if ((event.sequence ?? 0) <= cursor) {
+      session.events.push(event);
+    } else {
+      knownIds ??= new Set(session.events.map(existing => existing.id));
+      if (!knownIds.has(event.id) && applyNewEvent(session, event)) knownIds.add(event.id);
+    }
+  }
+  return session;
+}
+
+export function applyRuntimeReceipt(session: SessionSnapshot, receipt: RuntimeCommitReceipt): boolean {
+  return !receipt.duplicate && applyNewEvent(session, receipt.event);
+}
+
+export function applyRuntimeEvent(session: SessionSnapshot, event: RuntimeEvent): void {
+  if (!session.events.some(existing => existing.id === event.id)) applyNewEvent(session, event);
+}
+
+function applyNewEvent(session: SessionSnapshot, event: RuntimeEvent): boolean {
+  if (event.sequence !== undefined && event.sequence <= (session.replayCursor ?? 0)) return false;
+  session.events.push(event);
   if (event.sequence !== undefined) session.replayCursor = Math.max(session.replayCursor ?? 0, event.sequence);
   session.updatedAt = event.timestamp;
 
@@ -140,7 +171,7 @@ export function applyRuntimeEvent<TPayload>(session: SessionSnapshot, event: Run
       if (activity) {
         activity.status = "completed";
         activity.detail = payload.result;
-        if (payload.presentation) activity.presentation = JSON.parse(JSON.stringify(payload.presentation));
+        if (payload.presentation) activity.presentation = cloneJson(payload.presentation);
       }
       break;
     }
@@ -150,7 +181,7 @@ export function applyRuntimeEvent<TPayload>(session: SessionSnapshot, event: Run
       if (activity) {
         activity.status = "failed";
         activity.detail = payload.result;
-        if (payload.presentation) activity.presentation = JSON.parse(JSON.stringify(payload.presentation));
+        if (payload.presentation) activity.presentation = cloneJson(payload.presentation);
       }
       break;
     }
@@ -160,7 +191,7 @@ export function applyRuntimeEvent<TPayload>(session: SessionSnapshot, event: Run
       if (activity) {
         activity.status = "cancelled";
         activity.detail = payload.result;
-        if (payload.presentation) activity.presentation = JSON.parse(JSON.stringify(payload.presentation));
+        if (payload.presentation) activity.presentation = cloneJson(payload.presentation);
       }
       break;
     }
@@ -213,10 +244,10 @@ export function applyRuntimeEvent<TPayload>(session: SessionSnapshot, event: Run
       if (session.queue.length > 0 && activeRunIds(session).length === 0) session.status = "queued";
       break;
     case "plan.updated":
-      session.plan = JSON.parse(JSON.stringify((event.payload as { plan: SessionSnapshot["plan"] }).plan));
+      session.plan = cloneJson((event.payload as { plan: SessionSnapshot["plan"] }).plan);
       break;
     case "turn.diff.updated":
-      session.turnDiff = JSON.parse(JSON.stringify((event.payload as { diff: SessionSnapshot["turnDiff"] }).diff));
+      session.turnDiff = cloneJson((event.payload as { diff: SessionSnapshot["turnDiff"] }).diff);
       break;
     case "runtime.error": {
       const payload = event.payload as { error?: { message?: string; phase?: string } };
@@ -235,7 +266,8 @@ export function applyRuntimeEvent<TPayload>(session: SessionSnapshot, event: Run
       break;
     }
   }
-  projectRuntimeItem(session, event as RuntimeEvent);
+  projectRuntimeItem(session, event);
+  return true;
 }
 
 function withMessageOwner(message: AgentMessage, session: SessionSnapshot, event: RuntimeEvent): AgentMessage {

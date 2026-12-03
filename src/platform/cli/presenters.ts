@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import { CliEvent, CliPresenter } from "./contracts";
 
 export interface CliTextOutput {
@@ -241,7 +242,7 @@ export class ChineseTtyPresenter implements CliPresenter {
         break;
       case "terminal.output":
         this.line(`终端输出 · ${stringValue(data.executionId)} · ${stringValue(data.stream)} · ${numberValue(data.offset)}–${numberValue(data.offset) + numberValue(data.bytes)} / ${numberValue(data.totalBytes)} 字节`);
-        if (stringValue(data.text)) this.line(stripAnsi(stringValue(data.text)));
+        if (stringValue(data.text)) this.line(stripVTControlCharacters(stringValue(data.text)));
         if (data.nextOffset !== null) this.line(this.paint("dim", `继续偏移：${numberValue(data.nextOffset)}`));
         break;
       case "workspace":
@@ -332,7 +333,7 @@ export class ChineseTtyPresenter implements CliPresenter {
       const output = recordValue(presentation[stream]);
       if (!output) continue;
       this.line(`  ${stream}：${numberValue(output.totalBytes)} 字节${booleanValue(output.truncated) ? " · 已截断，可续读" : ""}`);
-      const preview = stripAnsi(stringValue(output.preview));
+      const preview = stripVTControlCharacters(stringValue(output.preview));
       if (preview) this.line(`    ${preview.slice(0, 600).replace(/\r?\n/gu, "\n    ")}${preview.length > 600 ? "…" : ""}`);
     }
   }
@@ -498,8 +499,4 @@ function optionalNumber(value: unknown): string {
 
 function booleanValue(value: unknown): boolean {
   return value === true;
-}
-
-function stripAnsi(value: string): string {
-  return value.replace(/[\u001B\u009B](?:\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/gu, "");
 }

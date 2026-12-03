@@ -1,5 +1,7 @@
 # Agent 边界与本轮优化（1.8.2–1.8.3）
 
+此页记录 1.8.2–1.8.3 的历史边界。现行桌面、运行时和存储的维护入口见[工程架构](工程架构.md)。
+
 桌面宿主管理凭据、进程和安装器；HTTP Application Port 管理会话与协议投影；Viniper Harness 和 Claude Code Adapter 分别拥有各自执行生命周期。前端消费状态与事件，不执行 Provider 请求、不写 SQLite，也不读取明文 Key。
 
 ## 独立模块

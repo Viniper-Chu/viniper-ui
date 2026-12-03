@@ -1,3 +1,7 @@
+import { NodeAgentFiles } from "../filesystem/node-agent-files";
+import { createNodeLocalDeployment } from "../runtime-host/local-deployment";
+import { NodeArtifactFiles } from "../filesystem/node-artifact-files";
+import { NodeTransferFiles } from "../filesystem/node-transfer-files";
 import { realpath, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { SessionSnapshot } from "../../core/contracts";
@@ -47,9 +51,10 @@ import { SmartRoutingService } from "../../features/providers/model-routing-serv
 import { ProjectIndexService } from "../../features/project-indexing/project-index-service";
 import { ManagedArtifactService } from "../../features/tool-output/managed-artifact-service";
 import { ArtifactRetentionService } from "../../features/artifact-retention/artifact-retention-service";
-import { NotificationService, SystemNotificationAdapter } from "../../features/notifications/notification-service";
+import type { SystemNotificationAdapter } from "../../core/notification-contracts";
+import { NotificationService } from "../../features/notifications/notification-service";
 import { ExtensionManager } from "../../features/extensions/extension-manager";
-import { ExtensionPackageManager } from "../../features/extensions/extension-package-manager";
+import { NodeExtensionPackages } from "../filesystem/node-extension-packages";
 import { ManagedPluginProcessHost } from "../process/managed-plugin-process";
 import { LocalModelService } from "../../features/local-models/local-model-service";
 import { createLocalModelProvider } from "../../features/local-models/local-model-provider";
@@ -79,6 +84,7 @@ export interface HarnessApplicationFactoryOptions {
   dataRoot: string;
   workingDirectory: string;
   assetsRoot: string;
+  projectPrivateRoots?: readonly string[];
   secretVault: SecretVault;
   demoDelayMs?: number;
   approvalHostMode?: ApprovalHostMode;
@@ -149,7 +155,7 @@ export async function createHarnessApplication(
   options: HarnessApplicationFactoryOptions,
 ): Promise<HarnessApplicationBundle> {
   const projectFilesystem = new NodeProjectFilesystem({
-    protectedRoots: [options.dataRoot, options.assetsRoot],
+    protectedRoots: [options.dataRoot, options.assetsRoot, ...(options.projectPrivateRoots ?? [])],
     managedRoot: join(options.dataRoot, "programming"),
   });
   const workingDirectory = options.defaultProjectAccess?.enabled
@@ -157,20 +163,18 @@ export async function createHarnessApplication(
     : await canonicalHostWorkingDirectory(options.workingDirectory);
   const store = new SQLiteStore(options.dataRoot);
   await store.initialize();
-  const artifactService = new ManagedArtifactService({ dataRoot: options.dataRoot, persistence: store });
+  const artifactService = new ManagedArtifactService({ files: new NodeArtifactFiles(options.dataRoot), persistence: store });
   await artifactService.initialize();
   const retentionService = new ArtifactRetentionService(artifactService);
-  const notificationService = new NotificationService(options.systemNotificationAdapter ?? { deliver: async () => undefined });
+  const notificationService = new NotificationService(options.systemNotificationAdapter);
   const registry = new ProviderRegistry(options.demoDelayMs);
   const secrets = new SecretService(options.secretVault, store);
+  const localDeployment = createNodeLocalDeployment();
   const providerSettings = new ProviderSettingsService(
     store,
     secrets,
     registry,
-    undefined,
-    undefined,
-    options.providerFetchImpl,
-    options.allowExternalNetwork === true,
+    { fetchImpl: options.providerFetchImpl, allowExternalNetwork: options.allowExternalNetwork, localDeployment },
   );
   const claudeCodeProbe = options.claudeCode?.probe
     ?? (options.claudeCode?.enabled ? await probeClaudeCode() : {
@@ -200,14 +204,15 @@ export async function createHarnessApplication(
     save: (value) => store.saveSetting("cp5.composition", value),
   });
   const toolRegistry = new ToolRegistry();
-  for (const tool of createFileTools(new WindowsFileOpener(), { recoveryRoot: join(options.dataRoot, "file-recovery") })) toolRegistry.register(tool);
+  const agentFiles = new NodeAgentFiles(join(options.dataRoot, "file-recovery"));
+  for (const tool of createFileTools(new WindowsFileOpener(), agentFiles)) toolRegistry.register(tool);
   const helperHost = new LocalFileHelperHost(join(options.assetsRoot, "agent-helpers"));
   for (const tool of createStructuredFileTools(helperHost)) toolRegistry.register(tool);
   toolRegistry.register(createQuadraticCheckTool(helperHost));
   toolRegistry.register(createRationalTool(helperHost));
-  toolRegistry.register(createLocalImageTool(registry));
+  toolRegistry.register(createLocalImageTool(agentFiles));
   const documentWorkflowHost = discoverDocumentWorkflowHost();
-  if (documentWorkflowHost) for (const tool of createDocumentWorkflowTools(documentWorkflowHost)) toolRegistry.register(tool);
+  if (documentWorkflowHost) for (const tool of createDocumentWorkflowTools(documentWorkflowHost, agentFiles)) toolRegistry.register(tool);
   for (const tool of createProgrammingTools(projectFilesystem)) toolRegistry.register(tool);
   const terminalService = new TerminalService(new WindowsProcessHost({
     managedRoot: join(options.dataRoot, "terminal-output"),
@@ -235,13 +240,12 @@ export async function createHarnessApplication(
     modelId: "demo-default",
   }))) toolRegistry.register(tool);
   const telemetry = new TokenLedger(store);
-  const memoryService = new MemoryService(store);
   const compactionService = new ContextCompactionService(store);
   const routingService = new SmartRoutingService(registry, Date.now, store);
-  const projectIndexService = new ProjectIndexService(store);
+  const projectIndexService = new ProjectIndexService(projectFilesystem, store);
   const lspService = new LspService({ filesystem: projectFilesystem, index: projectIndexService, localProvider: "typescript-javascript" });
   const localModelService = new LocalModelService(store, Date.now, 1, (record) => {
-    const provider = createLocalModelProvider(record, options.providerFetchImpl);
+    const provider = createLocalModelProvider(record, options.providerFetchImpl, localDeployment);
     if (provider) registry.register(provider);
   });
   const diagnosticsService = new DiagnosticsService({
@@ -255,10 +259,12 @@ export async function createHarnessApplication(
     load: (key) => store.loadSetting(key),
     save: (key, value) => store.saveSetting(key, value),
   }, options.maxConcurrentRuns === undefined ? undefined : { maxConcurrentRuns: options.maxConcurrentRuns });
+  const memoryService = new MemoryService(store, Date.now, () => settingsService.snapshot().memoryStaleDays);
   const updateService = new UpdateService();
   let application!: DesktopApplication;
+  const transferFiles = new NodeTransferFiles(options.dataRoot);
   const dataTransferService = new DataTransferService({
-    dataRoot: options.dataRoot,
+    files: transferFiles,
     repository: {
       exportData: async (scope: ArchiveScope): Promise<ArchiveDataset> => {
         const snapshot = application.snapshot();
@@ -292,6 +298,7 @@ export async function createHarnessApplication(
     },
   });
   const credentialBundleService = new CredentialBundleService({
+    files: transferFiles,
     vault: {
       listPortable: async () => secrets.snapshot().references.map((reference) => ({ id: reference.id, label: reference.id, configured: reference.configured })),
       read: async (id) => (await secrets.readForProvider(id)) ?? undefined,
@@ -299,9 +306,8 @@ export async function createHarnessApplication(
     },
   });
   const extensionManager = new ExtensionManager({
-    dataRoot: options.dataRoot,
     persistence: store,
-    packages: new ExtensionPackageManager({ dataRoot: options.dataRoot }),
+    packages: new NodeExtensionPackages({ dataRoot: options.dataRoot }),
     processHost: new ManagedPluginProcessHost({ dataRoot: options.dataRoot }),
     mcpConnector: connectLoopbackMcp,
     toolRegistry,
@@ -323,6 +329,7 @@ export async function createHarnessApplication(
     (sessionId) => runtime?.isRunning(sessionId) ?? false,
   );
   runtime = new AgentRuntime({
+    reportObserverFailure: channel => diagnosticsService.record({ code: "runtime.observer-failed", level: "warn", status: channel }),
     persistence: store,
     defaultWorkingDirectory: workingDirectory,
     defaultProjectAccess: options.defaultProjectAccess,

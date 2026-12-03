@@ -1,12 +1,12 @@
+import { MemoryExtensionStore } from "../fixtures/memory-extension-store";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ExtensionManager } from "../../src/features/extensions/extension-manager";
-import { ExtensionPackageManager } from "../../src/features/extensions/extension-package-manager";
+import { NodeExtensionPackages } from "../../src/platform/filesystem/node-extension-packages";
 import { connectLoopbackMcp } from "../../src/features/extensions/loopback-mcp-connector";
-import { PersistedExtensionMetadata } from "../../src/core/extension-contracts";
 import { ToolExecutor, ToolRegistry } from "../../src/features/tools/tool-registry";
 
 async function fixture() {
@@ -40,17 +40,16 @@ async function fixture() {
   assert.ok(address && typeof address !== "string");
   const endpoint = `http://127.0.0.1:${address.port}`;
   const registry = new ToolRegistry();
-  let saved: PersistedExtensionMetadata = { enabledSkillsBySession: {} };
   const dataRoot = join(process.cwd(), "codex", "运行残留", "mcp-lifecycle");
+  const persistence = new MemoryExtensionStore();
   const manager = new ExtensionManager({
-    dataRoot,
-    persistence: { loadExtensionMetadata: async () => structuredClone(saved), saveExtensionMetadata: async (value) => { saved = structuredClone(value); } },
-    packages: new ExtensionPackageManager({ dataRoot }),
+    persistence,
+    packages: new NodeExtensionPackages({ dataRoot }),
     processHost: { invoke: async () => { throw new Error("No plugin process is allowed in this fixture"); }, dispose: async () => {} },
     toolRegistry: registry, mcpConnector: connectLoopbackMcp,
   });
   await manager.initialize();
-  return { manager, registry, calls, names, endpoint, cleanup: async () => {
+  return { manager, registry, calls, names, endpoint, persistence, cleanup: async () => {
     await manager.dispose();
     server.closeAllConnections();
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
@@ -134,5 +133,30 @@ test("MCP disconnect/configure/refresh serialize behind discovery and revoke onl
     f.registry.register(replacement);
     await f.manager.disconnectMcp("workstation-loopback");
     assert.equal(f.registry.get(name), replacement, "disconnect must not delete a later different owner");
+  } finally { await f.cleanup(); }
+});
+
+test("a failed MCP reconfiguration retains the previous endpoint and its live tool", async t => {
+  const f = await fixture();
+  try {
+    const first = f.endpoint + "/first";
+    await f.manager.configureMcp({id: "lesson", endpoint: first});
+    await f.manager.connectMcp("lesson");
+    const name = "mcp.lesson.workstation.identity";
+    const active = f.registry.get(name);
+    const failure = t.mock.method(f.persistence, "updateExtensionMetadata", async () => { throw new Error("fixture store busy"); });
+    await assert.rejects(f.manager.configureMcp({id: "lesson", endpoint: f.endpoint + "/second"}), /store busy/);
+    assert.equal(f.manager.snapshot().mcpConnections?.[0].endpoint, first);
+    assert.equal(f.manager.snapshot().mcpConnections?.[0].connected, true);
+    assert.equal(f.registry.get(name), active);
+    const result = await active.execute({id:"verify", name, summary:"local receipt", readOnly:true, scope:"computer", input:{}},
+      {sessionId:"session", runId:"run", signal:new AbortController().signal});
+    assert.equal(result.isError, false);
+    assert.ok(f.calls.some(call => call.path === "/first" && call.method === "tools/call"));
+    assert.ok(!f.calls.some(call => call.path === "/second"));
+    failure.mock.restore();
+    assert.equal((await f.persistence.loadExtensionMetadata()).mcpConnections?.[0].connected, false);
+    await f.manager.disconnectMcp("lesson");
+    assert.equal(f.registry.has(name), false);
   } finally { await f.cleanup(); }
 });

@@ -31,15 +31,16 @@ export class SkillCatalog {
     for (const id of this.loaded.keys()) {
       if (!this.metadata.has(id)) this.loaded.delete(id);
     }
-    let pruned = false;
-    for (const ids of this.enabledBySession.values()) {
+    const changedSessions: string[] = [];
+    for (const [sessionId, ids] of this.enabledBySession) {
+      const previousSize = ids.size;
       for (const id of ids) {
         if (this.metadata.has(id)) continue;
         ids.delete(id);
-        pruned = true;
       }
+      if (ids.size !== previousSize) changedSessions.push(sessionId);
     }
-    if (pruned) await this.persist();
+    if (changedSessions.length) await this.persist(changedSessions);
     this.publish();
   }
 
@@ -67,7 +68,7 @@ export class SkillCatalog {
     if (enabled) ids.add(skillId);
     else ids.delete(skillId);
     this.enabledBySession.set(sessionId, ids);
-    await this.persist();
+    await this.persist([sessionId]);
     this.publish();
     return true;
   }
@@ -90,14 +91,11 @@ export class SkillCatalog {
     return result;
   }
 
-  private async persist(): Promise<void> {
-    const current = await this.persistence.loadExtensionMetadata();
-    await this.persistence.saveExtensionMetadata({
-      ...current,
-      enabledSkillsBySession: Object.fromEntries(
-        [...this.enabledBySession.entries()].map(([sessionId, ids]) => [sessionId, [...ids]]),
-      ),
-    });
+  private async persist(sessionIds: string[]): Promise<void> {
+    const choices = Object.fromEntries(sessionIds.map(id => [id, this.enabledIds(id)]));
+    await this.persistence.updateExtensionMetadata(current => ({
+      ...current, enabledSkillsBySession: { ...current.enabledSkillsBySession, ...choices },
+    }));
   }
 
   private publish(): void {

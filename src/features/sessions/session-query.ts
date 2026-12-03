@@ -1,3 +1,4 @@
+import { cloneJson } from "../../core/json-snapshot";
 import { SessionSnapshot } from "../../core/contracts";
 import { SessionQuery, SessionQueryResult } from "../../core/session-query-contracts";
 
@@ -24,10 +25,6 @@ export function querySessions(sessions: readonly SessionSnapshot[], query: Sessi
     .sort((left, right) => (left.pinned === right.pinned ? right.updatedAt - left.updatedAt : left.pinned ? -1 : 1));
   const offset = Math.max(0, Math.trunc(query.offset ?? 0));
   const limit = Math.min(MAX_LIMIT, Math.max(1, Math.trunc(query.limit ?? DEFAULT_LIMIT)));
-  const items = filtered.slice(offset, offset + limit).map(clone);
+  const items = filtered.slice(offset, offset + limit).map(cloneJson);
   return { items, total: filtered.length, offset, limit, hasMore: offset + items.length < filtered.length };
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
 }

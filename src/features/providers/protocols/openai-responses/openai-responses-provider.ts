@@ -1,26 +1,25 @@
+import { decodeToolArguments, replayToolArguments } from "../shared/tool-arguments";
 import { cloudEffort } from "../shared/cloud-effort";
 import {
   ProviderEvent,
   ProviderHistoryEntry,
   ProviderProfile,
   ProviderRequest,
-  ProviderToolCallItem,
 } from "../../../../core/provider-contracts";
 import { projectCachePolicy } from "../../cache-policies/provider-cache-policy";
 import { ModelProvider } from "../../model-provider";
 import { isProviderCapabilityEnabled } from "../../provider-capabilities";
-import { ProviderTransport } from "../shared/provider-transport";
+import { ProviderTransport, ProviderTransportError } from "../shared/provider-transport";
 import {
   descriptorFor,
   numberOrNull,
   numberOrZero,
-  parseArguments,
   ProtocolProviderOptions,
   stableInstructions,
   toolDefinitions,
   usage,
 } from "../shared/protocol-helpers";
-import { readSseFrames } from "../shared/sse";
+import { decodeProviderFrame, readSseFrames } from "../shared/sse";
 
 export class OpenAIResponsesProvider implements ModelProvider {
   readonly descriptor;
@@ -49,9 +48,15 @@ export class OpenAIResponsesProvider implements ModelProvider {
     let reasoningItemId: string | undefined;
     let completedUsage: ReturnType<typeof mapResponsesUsage> | undefined;
     for await (const frame of readSseFrames(response.body, signal)) {
-      if (!frame.data || frame.data === "[DONE]") continue;
-      const payload = JSON.parse(frame.data) as ResponsesEvent;
+      const payload = decodeProviderFrame<ResponsesEvent>(frame);
+      if (!payload) continue;
       const type = payload.type ?? frame.event;
+      const status = payload.response?.status;
+      if (type === "response.failed" || status === "failed" || status === "cancelled") throw new ProviderTransportError("stream-error");
+      if (type === "response.incomplete" || status === "incomplete") {
+        if (payload.response?.incomplete_details?.reason !== "max_output_tokens") throw new ProviderTransportError("stream-error");
+        yield { kind: "response.incomplete", reason: "output-limit" };
+      }
       if (typeof payload.response?.id === "string") responseId = payload.response.id;
       if (type === "response.output_text.delta" && typeof payload.delta === "string") {
         yield { kind: "text.delta", text: payload.delta };
@@ -84,7 +89,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
           callId: call.callId,
           name: call.name,
           argumentsText: call.argumentsText,
-          arguments: parseArguments(call.argumentsText),
+          ...decodeToolArguments(call.argumentsText),
           protocolItemId: call.itemId,
         },
       };
@@ -212,7 +217,7 @@ function responseInput(history: ProviderHistoryEntry[], preserveReasoningItems: 
           ...(item.protocolItemId ? { id: item.protocolItemId } : {}),
           call_id: item.callId,
           name: item.name,
-          arguments: item.argumentsText,
+          arguments: replayToolArguments(item),
         });
       } else if (item.type === "tool-result") {
         input.push({ type: "function_call_output", call_id: item.callId, output: item.content });
@@ -236,6 +241,8 @@ interface ResponsesEvent {
   };
   response?: {
     id?: string;
+    status?: string;
+    incomplete_details?: { reason?: string } | null;
     usage?: ResponsesUsage;
   };
 }

@@ -27,8 +27,9 @@ test("CP8 Windows Preview packaging exposes portable and current-user installer 
   assert.match(source, /installerKind:\s*"electron-builder-nsis"/u);
   assert.match(source, /safeReset\(stageRoot, residueRoot\)/u);
 
-  const desktopMain = await readFile(join(root, "src", "platform", "desktop", "main.ts"), "utf8");
-  assert.match(desktopMain, /join\(app\.getPath\("appData"\), "Viniper workstation Preview"\)/u);
+  const desktopMain = await readFile(join(root, "resources", "viniper-ui", "desktop", "main.js"), "utf8");
+  assert.match(desktopMain, /data_dir_name:\s*"Viniper workstation Preview"/u);
+  assert.match(desktopMain, /app\.getPath\("appData"\)/u);
 
   await access(join(root, "scripts", "install-preview.ps1"));
   await access(join(root, "scripts", "uninstall-preview.ps1"));

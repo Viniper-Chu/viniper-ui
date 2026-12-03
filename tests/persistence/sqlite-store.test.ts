@@ -1,3 +1,4 @@
+import { SchedulerService } from "../../src/features/scheduler/scheduler-service";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -18,15 +19,18 @@ import { UnavailableSecretVault } from "../../src/platform/security/unavailable-
 
 const outputRoot = join(process.cwd(), "codex", "运行残留");
 
-test("deleted schedule history and a missing target do not block application restart", async () => {
+test("deleted schedule history and a missing target do not block application restart", async t => {
   const root = await freshRoot("sqlite-schedule-target-");
   const options = { dataRoot: root, workingDirectory: root, assetsRoot: process.cwd(), secretVault: new UnavailableSecretVault(), externalScheduleDispatch: true };
   let bundle = await createHarnessApplication(options);
   try {
     const session = await bundle.runtime.createSession(root);
     const draft = { name: "restart", prompt: "do not run", schedule: { kind: "interval" as const, everyMs: 60_000 }, target: { kind: "existing-session" as const, sessionId: session.id } };
+    const fullSessionRead = t.mock.method(bundle.runtime, "getSession");
     const deleted = await bundle.application.createSchedule(draft) as ScheduleDefinition;
     const active = await bundle.application.createSchedule(draft) as ScheduleDefinition;
+    assert.equal(fullSessionRead.mock.callCount(), 0);
+    fullSessionRead.mock.restore();
     await bundle.application.deleteSchedule(deleted.id);
     assert.equal(await bundle.runtime.deleteSession(session.id), true);
     await bundle.application.dispose();
@@ -124,8 +128,7 @@ test("SQLite state survives restart across formal application persistence ports"
     const settings: ProviderConnectionSettings = { schemaVersion: 2, profiles: {} };
     await first.appendCoordination(coordination);
     await first.appendUsage(usage);
-    await first.saveSchedules([schedule]);
-    await first.appendScheduleHistory(history);
+    await first.commitScheduleChanges([schedule], [history]);
     await first.saveExtensionMetadata(extensions);
     await first.saveProviderSettings(settings);
     await first.saveSecretReferences([{ id: "provider.demo.api-key", configured: true, updatedAt: 203 }]);
@@ -391,6 +394,414 @@ async function fileExists(path: string): Promise<boolean> {
   }
 }
 
+for (const failure of ["both terminal rows rejected", "committed terminal receipt unavailable"] as const) {
+  test(`runtime releases execution and recovers history once when ${failure}`, async t => {
+    const root = await freshRoot("sqlite-ended-run-");
+    const bundle = await createHarnessApplication({dataRoot:root, assetsRoot:root, workingDirectory:root,
+      maxConcurrentRuns:1, allowExternalNetwork:false, demoDelayMs:0, secretVault:new UnavailableSecretVault()});
+    const {runtime, storage} = bundle;
+    const db = new DatabaseSync(join(root, "harness.sqlite"));
+    let broken = true;
+    try {
+      const session = runtime.getSession(runtime.snapshot().activeSessionId)!;
+      if (failure === "both terminal rows rejected") {
+        // Triggers run on the storage connection; a table keeps the switch visible to both connections.
+        db.exec("CREATE TABLE fault_for(session TEXT);");
+        db.prepare("INSERT INTO fault_for VALUES (?)").run(session.id);
+        db.exec("CREATE TRIGGER reject_end BEFORE INSERT ON events WHEN NEW.type IN ('run.completed','run.failed') AND NEW.session_id IN (SELECT session FROM fault_for) BEGIN SELECT RAISE(ABORT,'fixture refused'); END");
+      } else {
+        const commit = storage.commitEvent.bind(storage), read = storage.readCommittedEvent.bind(storage);
+        t.mock.method(storage, "commitEvent", async (...args: Parameters<typeof commit>) => {
+          const receipt = await commit(...args);
+          if (broken && args[0].sessionId === session.id && args[0].type === "run.completed") throw new Error("lost reply");
+          return receipt;
+        });
+        t.mock.method(storage, "readCommittedEvent", async (id: string) => {
+          if (broken) throw new Error("readback unavailable");
+          return read(id);
+        });
+      }
+      const completions: string[] = [];
+      runtime.onRunCompleted(c => { completions.push(c.runId); });
+      const send = async (item: typeof session, text: string) => {
+        const r = await runtime.send({sessionId:item.id, text, selectedModel:item.selectedModel,
+          permissionMode:item.permissionMode, attachments:[],origin:{kind:"user"}});
+        assert.ok(r.runId); return r.runId;
+      };
+      const id = await send(session, "演示只读工具");
+      await assert.rejects(runtime.flushRunPersistence(id));
+      assert.equal(runtime.isRunning(session.id), false, "storage cannot occupy a model slot");
+      assert.equal(runtime.getSession(session.id)?.status, "failed");
+      assert.equal(runtime.snapshot().sessions.find(s => s.id === session.id)?.activeRunId, undefined);
+      assert.equal(runtime.unfinishedRunCount(), 0);
+      assert.equal(runtime.listRuns(session.id).find(r => r.runId === id)?.historyPending, true);
+      assert.ok(!completions.includes(id));
+      const other = await runtime.createSession(root);
+      const otherId = await send(other, "你是谁");
+      await runtime.flushRunPersistence(otherId);
+      assert.equal(runtime.listRuns(other.id).at(-1)?.status, "completed");
+      broken = false;
+      if (failure === "both terminal rows rejected") db.exec("DROP TRIGGER reject_end");
+      await Promise.all([runtime.flushRunPersistence(id),runtime.flushRunPersistence(id)]);
+      const events = (await storage.load())!.events.filter(e => e.turnId === id);
+      assert.equal(events.filter(e => e.type === "tool.completed").length, 1);
+      assert.equal(events.filter(e => e.type === "message.completed").length, 1);
+      const outcome = failure === "both terminal rows rejected" ? "failed" : "completed";
+      assert.deepEqual(events.filter(e => ["run.completed","run.failed"].includes(e.type)).map(e => e.type), ["run." + outcome]);
+      assert.equal(runtime.listRuns(session.id).find(r => r.runId === id)?.status, outcome);
+      assert.equal(completions.filter(value => value === id).length, 1);
+      assert.equal(runtime.getSession(session.id)?.historyPending, undefined);
+      await runtime.flushRunPersistence(await send(session, "你是谁"));
+    } finally {
+      broken = false;
+      db.exec("DROP TRIGGER IF EXISTS reject_end");
+      db.close();
+      try { await bundle.application.dispose(); } finally { await rm(root,{recursive:true,force:true}); }
+    }
+  });
+}
+
+test("capacity cancellation repairs its receipt without starting the queued provider", async () => {
+  const root = await freshRoot("sqlite-cancel-queue-");
+  const bundle = await createHarnessApplication({dataRoot:root, assetsRoot:root, workingDirectory:root,
+    maxConcurrentRuns:1, allowExternalNetwork:false, demoDelayMs:0, secretVault:new UnavailableSecretVault()});
+  const {runtime, storage} = bundle;
+  const db = new DatabaseSync(join(root, "harness.sqlite"));
+  const blocker = runtime.snapshot().activeSessionId;
+  try {
+    await runtime.setPermissionMode(blocker, "ask");
+    await runtime.send({sessionId:blocker, text:"执行只读演示工具", selectedModel:"demo-default", permissionMode:"ask", attachments:[]});
+    for (let i = 0; i < 400 && !runtime.pendingToolApprovals().length; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(runtime.pendingToolApprovals().length, 1);
+    const queued = await runtime.createSession();
+    const {runId} = await runtime.send({sessionId:queued.id, text:"执行只读演示工具", selectedModel:queued.selectedModel,
+      permissionMode:queued.permissionMode, attachments:[], origin:{kind:"user"}});
+    assert.ok(runId);
+    const outcomes: string[] = [];
+    runtime.onRunCompleted(c => { if (c.runId === runId) outcomes.push(c.status); });
+    db.exec("CREATE TRIGGER reject_cancel BEFORE INSERT ON events WHEN NEW.type='run.cancelled' BEGIN SELECT RAISE(ABORT,'fixture cancel unavailable'); END");
+    await assert.rejects(runtime.cancelRun(runId));
+    assert.equal(runtime.getSession(queued.id)?.historyPending, true);
+    assert.equal(runtime.getSession(queued.id)?.status, "cancelled");
+    assert.deepEqual(outcomes, []);
+    db.exec("DROP TRIGGER reject_cancel");
+    await runtime.cancel(blocker);
+    // Global shutdown is also a consumer of unobserved persistence errors.
+    await runtime.flushPersistence();
+    const history = (await storage.load())!.events.filter(event => event.turnId === runId);
+    assert.equal(history.filter(e => e.type === "run.cancelled").length, 1);
+    assert.equal(history.filter(e => e.type === "run.started" || e.type === "tool.requested").length, 0);
+    assert.equal(runtime.getSession(queued.id)?.historyPending, undefined);
+    assert.deepEqual(outcomes, ["cancelled"]);
+    assert.equal(await runtime.renameSession(queued.id, "已取消"), true);
+  } finally {
+    db.exec("DROP TRIGGER IF EXISTS reject_cancel");
+    await runtime.cancel(blocker);
+    db.close();
+    try { await bundle.application.dispose(); } finally { await rm(root,{recursive:true,force:true}); }
+  }
+});
+
+test("cold recovery preserves a recorded stop and resolves a capacity admission with no saved route", async () => {
+  const root = await freshRoot("sqlite-interrupted-admission-");
+  const options = {dataRoot:root, assetsRoot:root, workingDirectory:root, demoDelayMs:0,
+    allowExternalNetwork:false, secretVault:new UnavailableSecretVault()};
+  let bundle = await createHarnessApplication(options);
+  try {
+    const owner = bundle.runtime.snapshot().activeSessionId;
+    const other = await bundle.runtime.createSession();
+    const saved = await bundle.storage.load();
+    const rows = saved!.application.sessions.map(s => s.id === owner ? {...s, status:"running" as const, activeRunId:"started"} :
+      {...s, status:"queued" as const});
+    await bundle.storage.saveSnapshot({...saved!.application, sessions:rows});
+    await bundle.storage.appendEvent({id:"admitted", sessionId:other.id, type:"run.queued", timestamp:10,
+      payload:{runId:"in-queue",reason:"capacity",origin:{kind:"user"}}});
+    await bundle.storage.appendEvent({id:"started", sessionId:owner, type:"run.started", timestamp:11,
+      payload:{runId:"started",inputText:"执行只读演示工具",origin:{kind:"user"}}});
+    await bundle.storage.appendEvent({id:"stopping", sessionId:owner, type:"interrupt.requested", timestamp:12,
+      payload:{runId:"started"}});
+    await bundle.application.dispose();
+    bundle = await createHarnessApplication(options);
+    await bundle.runtime.flushPersistence();
+    assert.equal(bundle.runtime.getSession(owner)?.status, "cancelled");
+    assert.equal(bundle.runtime.getSession(other.id)?.status, "failed");
+    assert.equal(bundle.runtime.unfinishedRunCount(), 0);
+    const events = (await bundle.storage.load())!.events;
+    assert.equal(events.filter(e => e.type === "run.replaying" || e.type === "tool.requested").length, 0);
+    assert.equal(events.filter(e => e.type === "run.cancelled" && e.turnId === "started").length, 1);
+    assert.equal(events.filter(e => e.type === "run.failed" && e.turnId === "in-queue").length, 1);
+    await bundle.application.dispose();
+    bundle = await createHarnessApplication(options);
+    assert.equal(bundle.runtime.getSession(other.id)?.activities.filter(a => a.runId === "in-queue").length, 1);
+  } finally { await bundle.application.dispose(); await rm(root,{recursive:true,force:true}); }
+});
+
+test("restart repairs a turn with a durable final answer without rerunning its tools", async () => {
+  const root = await freshRoot("sqlite-stopped-restart-");
+  const options = {dataRoot:root, assetsRoot:root, workingDirectory:root, allowExternalNetwork:false,
+    demoDelayMs:0, secretVault:new UnavailableSecretVault()};
+  let bundle = await createHarnessApplication(options);
+  try {
+    const db = new DatabaseSync(join(root, "harness.sqlite"));
+    const session = bundle.runtime.getSession(bundle.runtime.snapshot().activeSessionId)!;
+    let id: string;
+    try {
+      db.exec("CREATE TRIGGER reject_end BEFORE INSERT ON events WHEN NEW.type IN ('run.completed','run.failed') BEGIN SELECT RAISE(ABORT,'fixture interrupted'); END");
+      const result = await bundle.runtime.send({sessionId:session.id, text:"演示只读工具", attachments:[],
+        selectedModel:session.selectedModel, permissionMode:session.permissionMode, origin:{kind:"user"}});
+      assert.ok(result.runId); id = result.runId;
+      await assert.rejects(bundle.runtime.flushRunPersistence(id));
+      await assert.rejects(bundle.application.dispose());
+      db.exec("DROP TRIGGER reject_end");
+    } finally { db.close(); }
+    bundle = await createHarnessApplication(options);
+    await bundle.runtime.flushPersistence();
+    const rows = (await bundle.storage.load())!.events.filter(e => e.turnId === id);
+    assert.equal(rows.filter(e => e.type === "run.replaying").length, 0, "work was already performed");
+    assert.equal(rows.filter(e => e.type === "tool.completed").length, 1);
+    assert.equal(rows.filter(e => e.type === "message.completed").length, 1);
+    assert.equal(rows.filter(e => e.type === "run.failed").length, 1);
+    assert.equal(bundle.runtime.getSession(session.id)?.status, "failed");
+    await bundle.application.dispose();
+    bundle = await createHarnessApplication(options);
+    const again = bundle.runtime.getSession(session.id)!;
+    assert.equal(again.activities.filter(activity => activity.runId === id && activity.kind === "error"
+      && activity.title === "上次运行的结束状态未确认").length, 1, "restart must not apply the recovery activity twice");
+    const terminal = again.events.find(event => event.turnId === id && event.type === "run.failed")!;
+    assert.equal(again.replayCursor, terminal.sequence);
+  } finally {
+    try { await bundle.application.dispose().catch(() => {}); } finally { await rm(root,{recursive:true,force:true}); }
+  }
+});
+
+test("SQLite runtime events project one owner across a populated session catalogue", async t => {
+  const root = await freshRoot("sqlite-owned-event-");
+  const bundle = await createHarnessApplication({dataRoot:root, assetsRoot:root, workingDirectory:root,
+    allowExternalNetwork:false, demoDelayMs:0, secretVault:new UnavailableSecretVault()});
+  try {
+    const {runtime, storage} = bundle;
+    const owner = runtime.snapshot().activeSessionId;
+    const archive = Array.from({length:128}, (_, i) => createSessionSnapshot(root, i + 1));
+    assert.equal(await runtime.importSessions(archive), archive.length);
+    const commit = t.mock.method(storage, "commitEvent");
+    await runtime.renameSession(owner, "当前会话");
+    const run = await runtime.send({sessionId:owner, selectedModel:"demo-default", permissionMode:"auto",
+      text:"执行只读演示工具", attachments:[], origin:{kind:"user"}});
+    await runtime.flushRunPersistence(run.runId!);
+    const writes = commit.mock.calls.map(call => call.arguments);
+    assert.ok(writes.length > 3);
+    assert.deepEqual([...new Set(writes.map(([, app]) => app.sessions.length))], [1]);
+    assert.ok(writes.every(([event, app]) => app.sessions[0].id === event.sessionId));
+    const disk = (await storage.load())!.application;
+    assert.equal(disk.sessions.length, 129);
+    assert.equal(disk.sessions.find(s => s.id === owner)?.title, "当前会话");
+    assert.deepEqual(disk.sessions.find(s => s.id === owner)?.messages, runtime.getSession(owner)?.messages);
+  } finally { await bundle.application.dispose(); await rm(root,{recursive:true,force:true}); }
+});
+
+test("structural catalogue edits never rewrite an unrelated conversation", async () => {
+  const root = await freshRoot("sqlite-catalogue-delta-");
+  const bundle = await createHarnessApplication({dataRoot:root, assetsRoot:root, workingDirectory:root,
+    allowExternalNetwork:false, demoDelayMs:0, secretVault:new UnavailableSecretVault()});
+  const db = new DatabaseSync(join(root, "harness.sqlite"));
+  try {
+    const {runtime, storage} = bundle;
+    const original = runtime.snapshot().activeSessionId;
+    await runtime.renameSession(original, "已有会话");
+    const before = (await storage.load())!.application.sessions.find(s => s.id === original)!;
+    db.exec("CREATE TABLE untouched(id TEXT)");
+    db.prepare("INSERT INTO untouched VALUES (?)").run(original);
+    db.exec("CREATE TRIGGER no_rewrites BEFORE UPDATE ON sessions WHEN OLD.session_id IN (SELECT id FROM untouched) BEGIN SELECT RAISE(ABORT,'rewrote unrelated session'); END");
+    const other = await runtime.createSession();
+    assert.equal(await runtime.setActiveSession(original), true);
+    assert.equal(await runtime.importSessions([createSessionSnapshot(root, 19)]), 1);
+    assert.equal(await runtime.deleteSession(other.id), true);
+    const after = (await storage.load())!.application;
+    assert.equal(after.activeSessionId, original);
+    assert.deepEqual(after.sessions.find(s => s.id === original), before);
+    assert.equal(after.sessions.length, 2);
+  } finally { db.close(); await bundle.application.dispose(); await rm(root,{recursive:true,force:true}); }
+});
+
+for (const committed of [true, false]) {
+  test(`catalogue readback recovers an uncertain ${committed ? "committed" : "rejected"} edit before the next write`, async t => {
+    const root = await freshRoot("sqlite-uncertain-catalogue-");
+    const bundle = await createHarnessApplication({dataRoot:root, assetsRoot:root, workingDirectory:root,
+      demoDelayMs:0, allowExternalNetwork:false, secretVault:new UnavailableSecretVault()});
+    const {runtime, storage} = bundle;
+    try {
+      const owner = runtime.snapshot().activeSessionId;
+      const commit = storage.commitCatalog.bind(storage), read = storage.readCatalogIdentity.bind(storage);
+      let fault = true;
+      const write = t.mock.method(storage, "commitCatalog", async (change: Parameters<typeof commit>[0]) => {
+        if (!fault || committed) await commit(change);
+        if (fault) throw new Error("catalogue response unavailable");
+      });
+      t.mock.method(storage, "readCatalogIdentity", async () => {
+        if (fault) throw new Error("catalogue read unavailable");
+        return read();
+      });
+      await assert.rejects(runtime.createSession(), /response unavailable/);
+      assert.equal(runtime.listSessions().length, 1);
+      fault = false;
+      await runtime.renameSession(owner, "存储已恢复");
+      assert.equal(runtime.listSessions().length, committed ? 2 : 1);
+      assert.equal(write.mock.callCount(), 1, "confirmation must never reissue the edit");
+      const previous = (await storage.load())!.application;
+      assert.equal(previous.activeSessionId, runtime.snapshot().activeSessionId);
+      const extra = await runtime.createSession();
+      fault = true;
+      await assert.rejects(runtime.deleteSession(extra.id), /response unavailable/);
+      fault = false;
+      const attempt = await runtime.send({sessionId:extra.id,text:"你是谁",selectedModel:extra.selectedModel,
+        permissionMode:extra.permissionMode,attachments:[],origin:{kind:"user"}});
+      assert.equal(attempt.accepted, !committed);
+      if (attempt.runId) await runtime.flushRunPersistence(attempt.runId);
+      const saved = (await storage.load())!.application;
+      assert.deepEqual(runtime.listSessions().map(s=>s.id).sort(), saved.sessions.map(s=>s.id).sort());
+    } finally { await bundle.application.dispose(); await rm(root,{recursive:true,force:true}); }
+  });
+}
+
+test("confirmed catalogue changes survive a lost acknowledgement and pending deletion fences admission", async t => {
+  const root = await freshRoot("sqlite-catalogue-receipt-");
+  const bundle = await createHarnessApplication({dataRoot:root, assetsRoot:root, workingDirectory:root,
+    allowExternalNetwork:false, demoDelayMs:0, secretVault:new UnavailableSecretVault()});
+  const {runtime, storage} = bundle;
+  const commit = storage.commitCatalog.bind(storage);
+  let unblock!: () => void, entered!: () => void;
+  const deleting = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { unblock = resolve; });
+  try {
+    const fullHistoryLoads = t.mock.method(storage, "load");
+    t.mock.method(storage, "commitCatalog", async (change: Parameters<typeof commit>[0]) => {
+      if (change.removed.length) { entered(); await gate; }
+      await commit(change);
+      throw new Error("fixture lost acknowledgement");
+    });
+    const other = await runtime.createSession();
+    assert.equal(runtime.snapshot().activeSessionId, other.id);
+    const deletion = runtime.deleteSession(other.id);
+    await deleting;
+    try {
+      assert.ok(runtime.getSession(other.id));
+      assert.equal((await runtime.send({sessionId:other.id, text:"你是谁", selectedModel:other.selectedModel,
+        permissionMode:other.permissionMode, attachments:[]})).accepted, false);
+    } finally { unblock(); }
+    assert.equal(await deletion, true);
+    assert.equal(runtime.getSession(other.id), undefined);
+    assert.equal(fullHistoryLoads.mock.callCount(), 0, "catalogue acknowledgement must not hydrate unrelated messages and journal entries");
+    const saved = (await storage.load())!.application;
+    assert.equal(saved.sessions.length, 1);
+    assert.equal(saved.activeSessionId, runtime.snapshot().activeSessionId);
+  } finally { unblock(); await bundle.application.dispose(); await rm(root,{recursive:true,force:true}); }
+});
+
+test("catalogue writes publish after commit and archive import keeps live session ownership", async () => {
+  const root = await freshRoot("sqlite-catalogue-");
+  const bundle = await createHarnessApplication({dataRoot:root, assetsRoot:root, workingDirectory:root,
+    allowExternalNetwork:false, demoDelayMs:0, secretVault:new UnavailableSecretVault()});
+  const db = new DatabaseSync(join(root, "harness.sqlite"));
+  try {
+    const {runtime, storage} = bundle;
+    const original = runtime.snapshot().activeSessionId;
+    const other = await runtime.createSession();
+    const ids = () => runtime.listSessions().map(row => row.id).sort();
+    const before = ids();
+    db.exec("CREATE TRIGGER reject_catalogue BEFORE UPDATE ON app_state BEGIN SELECT RAISE(ABORT,'fixture catalogue unavailable'); END");
+    await assert.rejects(runtime.createSession(), /catalogue unavailable/);
+    assert.deepEqual(ids(), before);
+    assert.equal(runtime.snapshot().activeSessionId, other.id);
+    await assert.rejects(runtime.setActiveSession(original), /catalogue unavailable/);
+    assert.equal(runtime.snapshot().activeSessionId, other.id);
+    const imported = createSessionSnapshot(root, 17);
+    await assert.rejects(runtime.importSessions([imported]), /catalogue unavailable/);
+    assert.deepEqual(ids(), before);
+    await assert.rejects(runtime.deleteSession(other.id), /catalogue unavailable/);
+    assert.deepEqual(ids(), before);
+    db.exec("DROP TRIGGER reject_catalogue");
+
+    await runtime.setPermissionMode(original, "ask");
+    const run = await runtime.send({sessionId:original, text:"演示只读工具", attachments:[],
+      selectedModel:"demo-default", permissionMode:"ask", origin:{kind:"user"}});
+    assert.ok(run.runId);
+    try {
+      for (let i = 0; i < 400 && !runtime.pendingToolApprovals().length; i++) await new Promise(resolve => setTimeout(resolve, 5));
+      assert.equal(runtime.pendingToolApprovals().length, 1);
+      assert.equal(await runtime.importSessions([imported, imported]), 1);
+      const approval = runtime.pendingToolApprovals()[0];
+      assert.ok(await runtime.resolveToolApproval(original,run.runId,approval.callId,"allow-once"));
+      await runtime.flushRunPersistence(run.runId);
+      assert.equal(runtime.getSession(original)!.messages.at(-1)?.status, "completed");
+      const saved = (await storage.load())!.application.sessions.find(s => s.id === original)!;
+      assert.deepEqual(saved.messages, runtime.getSession(original)!.messages);
+    } finally { if (runtime.isRunning(original)) await runtime.cancelRun(run.runId); }
+  } finally { db.close(); await bundle.application.dispose(); await rm(root,{recursive:true,force:true}); }
+});
+
+test("a verified rejection of the completion row preserves the answer and releases its run slot", async () => {
+  const root = await freshRoot("sqlite-refused-completion-");
+  const bundle = await createHarnessApplication({dataRoot: root, workingDirectory: root, assetsRoot: process.cwd(),
+    secretVault: new UnavailableSecretVault(), demoDelayMs: 0, allowExternalNetwork:false});
+  const db = new DatabaseSync(join(root, "harness.sqlite"));
+  try {
+    db.exec("CREATE TRIGGER refuse_completion BEFORE INSERT ON events WHEN NEW.type='run.completed' BEGIN SELECT RAISE(ABORT,'fixture completion refused'); END");
+    const {runtime} = bundle;
+    const session = runtime.getSession(runtime.snapshot().activeSessionId)!;
+    const send = async (text: string) => {
+      const result = await runtime.send({sessionId:session.id, text, attachments:[], selectedModel:session.selectedModel,
+        permissionMode:session.permissionMode, origin:{kind:"user"}});
+      assert.ok(result.runId);
+      await runtime.flushRunPersistence(result.runId);
+      return result.runId;
+    };
+    const first = await send("演示只读工具");
+    const events = (await bundle.storage.load())!.events.filter(event => event.turnId === first);
+    assert.ok(events.some(event => event.type === "message.completed"));
+    assert.equal(events.filter(event => event.type === "tool.completed").length, 1);
+    assert.deepEqual(events.filter(event => ["run.completed","run.failed"].includes(event.type)).map(event => event.type), ["run.failed"]);
+    assert.equal(runtime.isRunning(session.id), false);
+    db.exec("DROP TRIGGER refuse_completion");
+    const next = await send("你是谁");
+    assert.equal(runtime.listRuns(session.id).find(run => run.runId === next)?.status, "completed");
+  } finally { db.close(); await bundle.application.dispose(); await rm(root, {recursive:true, force:true}); }
+});
+
+test("a lost SQLite acknowledgement publishes the committed tool result and terminal once", async t => {
+  const root = await freshRoot("sqlite-lost-receipt-");
+  const bundle = await createHarnessApplication({dataRoot: root, workingDirectory: root, assetsRoot: process.cwd(),
+    secretVault: new UnavailableSecretVault(), demoDelayMs: 0, allowExternalNetwork: false});
+  try {
+    const {runtime, storage} = bundle;
+    const commit = storage.commitEvent.bind(storage);
+    t.mock.method(storage, "commitEvent", async (...args: Parameters<typeof commit>) => {
+      const receipt = await commit(...args);
+      if (args[0].type === "tool.completed" || args[0].type === "run.completed") throw new Error("lost committed reply");
+      return receipt;
+    });
+    const commitDelta = storage.commitDeltaEvent.bind(storage);
+    t.mock.method(storage, "commitDeltaEvent", async (event: RuntimeEvent) => {
+      const receipt = await commitDelta(event);
+      if (event.type === "message.delta") throw new Error("lost delta reply");
+      return receipt;
+    });
+    const seen: string[] = [];
+    runtime.subscribeEvents(event => { seen.push(event.id); });
+    const session = runtime.getSession(runtime.snapshot().activeSessionId)!;
+    const result = await runtime.send({sessionId: session.id, text:"演示只读工具", attachments:[],
+      selectedModel:session.selectedModel, permissionMode:session.permissionMode, origin:{kind:"user"}});
+    assert.ok(result.runId);
+    await runtime.flushRunPersistence(result.runId);
+    const events = (await storage.load())!.events.filter(e => e.turnId === result.runId);
+    for (const type of ["tool.completed", "run.completed"]) assert.equal(events.filter(e => e.type === type).length, 1);
+    assert.ok(events.some(e => e.type === "message.delta"));
+    assert.ok(!events.some(e => e.type === "tool.failed" || e.type === "run.failed"));
+    assert.ok(events.every(e => seen.includes(e.id)));
+    assert.equal(new Set(seen).size, seen.length);
+    assert.equal(runtime.isRunning(session.id), false);
+  } finally { await bundle.application.dispose(); await rm(root, {recursive:true, force:true}); }
+});
+
 test("streaming deltas are durable without rewriting snapshots and recover exactly once", async () => {
   const root = await freshRoot("sqlite-stream-tail-");
   const store = new SQLiteStore(root); await store.initialize();
@@ -418,4 +829,167 @@ test("streaming deltas are durable without rewriting snapshots and recover exact
     bundle = await createHarnessApplication({ dataRoot: root, workingDirectory: root, assetsRoot: process.cwd(), secretVault: new UnavailableSecretVault(), externalScheduleDispatch: true });
     assert.equal(bundle.runtime.getSession(session.id)!.messages[0].text, "第一段\n  保留缩进\n最后一段");
   } finally { await bundle?.application.dispose(); await store.close(); await rm(root,{recursive:true,force:true}); }
+});
+
+test("a historical session owns untagged events consistently on write, retry, and full replay", async () => {
+  const root = await freshRoot("sqlite-event-owner-");
+  const store = new SQLiteStore(root);
+  try {
+    await store.initialize();
+    const session = createSessionSnapshot(root, 100, "historical", "auto", undefined, "claude-code");
+    const { events: _events, ...persisted } = session;
+    await store.saveSnapshot({ schemaVersion: 3, productVersion: PRODUCT_VERSION, activeSessionId: session.id, sessions: [persisted] });
+    const event: RuntimeEvent = { id: "historical-delta", sessionId: session.id, timestamp: 102,
+      type: "message.delta", payload: { runId: "r1", messageId: "m1", text: "数据" } };
+    const first = await store.commitDeltaEvent(event);
+    assert.equal(first.event.engineId, "claude-code");
+    // Upgraded databases supplied the default engine tag for pre-column rows.
+    const db = new DatabaseSync(store.databasePath);
+    try { db.prepare("UPDATE events SET engine_id = 'viniper' WHERE id = ?").run(event.id); }
+    finally { db.close(); }
+    const duplicate = await store.commitDeltaEvent(event);
+    const loaded = await store.load();
+    assert.equal(duplicate.duplicate, true);
+    assert.deepEqual(duplicate.event, loaded?.events[0]);
+    assert.equal(duplicate.event.engineId, "claude-code");
+  } finally {
+    await store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("SQLite open, close and migration follow invocation order on a shared handle", async () => {
+  const root = await freshRoot("sqlite-lifecycle-");
+  const store = new SQLiteStore(root);
+  try {
+    await writeLegacyFixture(root, 3);
+    const firstOpen = store.initialize();
+    const queuedClose = store.close();
+    await Promise.all([firstOpen, queuedClose]);
+    await assert.rejects(store.load(), /尚未初始化/u);
+    await Promise.all([store.initialize(), store.initialize()]);
+    const loaded = await store.load();
+    assert.equal(loaded?.events.length, 1);
+    assert.equal(loaded?.events[0].id, "legacy-event-3");
+    assert.equal((await readdir(store.rollbackRoot)).length, 1);
+    await Promise.all([store.close(), store.initialize()]);
+    assert.equal((await store.load())?.application.sessions.length, 1);
+  } finally {
+    await store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("opening an existing database uses SQLite pages without first buffering the database in JavaScript", async (t) => {
+  const root = await freshRoot("sqlite-reopen-");
+  const store = new SQLiteStore(root);
+  try {
+    await store.initialize();
+    await store.close();
+    const fs: typeof import("node:fs/promises") = require("node:fs/promises");
+    const reads = t.mock.method(fs, "readFile");
+    await store.initialize();
+    assert.equal(reads.mock.calls.filter(call => call.arguments[0] === store.databasePath).length, 0);
+  } finally {
+    await store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a failed schedule history insert rolls back its definition and preserves other schedules", async () => {
+  const root = await freshRoot("schedule-commit-");
+  const store = new SQLiteStore(root);
+  try {
+    await store.initialize();
+    const row: ScheduleDefinition = {id:"plan",name:"已保存",prompt:"测试",schedule:{kind:"once",runAt:1000},
+      target:{kind:"new-session"},enabled:true,createdAt:1,updatedAt:1};
+    const history: ScheduleHistoryRecord = {id:"one",scheduleId:row.id,triggeredAt:1000,source:"timer",status:"accepted",detail:"测试"};
+    await store.commitScheduleChanges([row,{...row,id:"other"}],[history]);
+    await assert.rejects(store.commitScheduleChanges([{...row,name:"不可见"}],[history]));
+    assert.deepEqual((await store.loadSchedules()).definitions.map(d => d.name), ["已保存","已保存"]);
+    assert.equal((await store.loadSchedules()).history.length, 1);
+  } finally { await store.close(); await rm(root,{recursive:true,force:true}); }
+});
+
+test("a late acknowledgement resolves one recovered occurrence without dispatching again", async () => {
+  const root = await freshRoot("schedule-late-ack-");
+  const runtime = {
+    getSessionRoute() { return undefined; },
+    async createSession() { throw new Error("unexpected dispatch"); },
+    async send() { throw new Error("unexpected dispatch"); },
+  };
+  let store = new SQLiteStore(root);
+  let scheduler = new SchedulerService(store, runtime, root, undefined, true);
+  try {
+    await store.initialize();
+    await scheduler.initialize();
+    const job = await scheduler.create({ name: "一次", prompt: "合成任务",
+      schedule: { kind: "once", runAt: 1 }, target: { kind: "new-session" } });
+    const [claim] = await scheduler.claimDue();
+    assert.ok(claim.claimId);
+    await scheduler.dispose();
+    await store.close();
+    store = new SQLiteStore(root);
+    await store.initialize();
+    scheduler = new SchedulerService(store, runtime, root, undefined, true);
+    await scheduler.initialize();
+    const [missing] = scheduler.snapshot().history;
+    assert.equal(missing.status, "unknown");
+    await scheduler.recordExternal("different-plan", true, "错误归属", claim.claimId);
+    assert.equal(scheduler.snapshot().history[0].status, "unknown");
+    await scheduler.recordExternal(job.id, true, "真实回执", claim.claimId);
+    await scheduler.recordExternal(job.id, false, "重复回执", claim.claimId);
+    assert.deepEqual(await scheduler.claimDue(), []);
+    const saved = await store.loadSchedules();
+    assert.deepEqual(saved.history.map(row => [row.id, row.status, row.triggeredAt, row.detail]),
+      [[claim.claimId, "accepted", missing.triggeredAt, "真实回执"]]);
+    assert.deepEqual(scheduler.snapshot().history, saved.history);
+    assert.equal(saved.definitions[0].enabled, false);
+  } finally {
+    await scheduler.dispose();
+    await store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("scheduler startup reads bounded owner histories and can settle an archived receipt in place", async () => {
+  const root = await freshRoot("schedule-window-");
+  const store = new SQLiteStore(root);
+  const runtime = {getSessionRoute: () => undefined, createSession: async () => { throw Error("unexpected creation"); },
+    send: async () => { throw Error("unexpected dispatch"); }};
+  const scheduler = new SchedulerService(store,runtime,root,undefined,true);
+  try {
+    await store.initialize();
+    const busy: ScheduleDefinition = {id:"busy",name:"活跃",prompt:"核对",enabled:false,status:"paused",
+      target:{kind:"new-session"},schedule:{kind:"interval",everyMs:60000},createdAt:1,updatedAt:1};
+    const records: ScheduleHistoryRecord[] = Array.from({length:82}, (_, index) => ({
+      id:`occurrence-${index}`, scheduleId:index === 1 ? "quiet" : "busy", triggeredAt:index,
+      status:index === 0 ? "unknown" : "accepted", source:"timer", detail:"原派发",
+    }));
+    await store.commitScheduleChanges([busy,{...busy,id:"quiet"}],records);
+    const all = store.loadSchedules.bind(store);
+    let decoded = 0;
+    store.loadSchedules = async limit => {
+      const result = await all(limit);
+      decoded += result.history.length;
+      return result;
+    };
+    await scheduler.initialize();
+    assert.equal(decoded,51);
+    const visible = scheduler.snapshot("by-schedule").history;
+    assert.equal(visible.length,51);
+    assert.ok(!visible.some(item => item.id === records[0].id));
+    await scheduler.recordExternal("quiet",false,"错误归属",records[0].id);
+    await scheduler.recordExternal("busy",true,"已确认",records[0].id);
+    await scheduler.recordExternal("busy",false,"重复提交",records[0].id);
+    assert.deepEqual(scheduler.snapshot("by-schedule").history,visible);
+    const saved = (await all()).history;
+    assert.equal(saved.length,records.length);
+    assert.equal(saved[0].id,records[0].id);
+    assert.equal(saved[0].detail,"已确认");
+  } finally {
+    await scheduler.dispose();
+    await store.close();
+    await rm(root,{recursive:true,force:true});
+  }
 });

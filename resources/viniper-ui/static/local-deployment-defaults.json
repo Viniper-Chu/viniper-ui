@@ -1,0 +1,4 @@
+{
+  "default_effort": "medium",
+  "budget_tokens": { "low": 256, "medium": 512, "high_and_above": 1024 }
+}

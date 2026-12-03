@@ -1,3 +1,7 @@
+import { SerialOperations } from "../../core/serial-operations";
+import { WorkflowSlots } from "./workflow-slots";
+import { errorMessage } from "../../core/runtime-error-contracts";
+import { cloneJson } from "../../core/json-snapshot";
 import { newId } from "../../core/ids";
 import { PermissionPolicy } from "../permissions/permission-policy";
 import { CoordinationEnvelope } from "../../core/coordination-contracts";
@@ -29,26 +33,29 @@ interface PendingSubagent {
   controller: AbortController;
   resolve: (receipt: SubagentReceipt) => void;
   earlyCompletion?: RunCompletion;
+  stopped?: Promise<void>;
+  finished?: Promise<SubagentReceipt>;
 }
 
 export class SubagentService {
   private readonly now: () => number;
-  private readonly maxConcurrent: number;
+  private readonly slots: WorkflowSlots;
   private readonly active = new Map<string, PendingSubagent>();
   private readonly recent: SubagentReceipt[] = [];
-  private readonly waiters: Array<() => void> = [];
   private unsubscribe?: () => void;
+  private readonly shutdown = new AbortController();
+  private readonly writes = new SerialOperations();
 
   constructor(private readonly options: SubagentServiceOptions) {
     this.now = options.now ?? Date.now;
-    this.maxConcurrent = clamp(options.maxConcurrent ?? 3, 1, 8);
+    this.slots = new WorkflowSlots(options.maxConcurrent, "子 Agent等待已取消。");
     this.unsubscribe = options.runtime.onRunCompleted((completion) => this.onCompletion(completion));
   }
 
   async initialize(): Promise<void> {
     const restored = await this.options.persistence?.load();
     if (!restored) return;
-    this.recent.push(...restored.recent.map(clone));
+    this.recent.push(...restored.recent.map(cloneJson));
     for (const receipt of restored.active) {
       this.recent.push(this.finish(receipt, "failed", "应用重启中断了此子 Agent；可重新发起。"));
     }
@@ -65,62 +72,102 @@ export class SubagentService {
       createdAt: this.now(),
       updatedAt: this.now(),
     };
-    await this.persistWith(receipt);
-    if (input.signal?.aborted) return this.finish(receipt, "cancelled", "子 Agent 请求已取消。");
-    const authorization = this.options.permission.begin({
-      sessionId: input.parentSessionId,
-      runId: receipt.id,
-      permissionMode: input.permissionMode,
-      tool: {
-        id: receipt.id,
-        name: "subagent.delegate",
-        summary: input.prompt,
-        readOnly: false,
-        scope: "computer",
-      },
-      signal: input.signal ?? new AbortController().signal,
-    });
-    const resolution = await authorization.resolution;
-    if (!resolution.allowed) return this.finish(receipt, "rejected", resolution.message);
-    await this.acquire(input.signal);
-    receipt.status = "running";
-    receipt.updatedAt = this.now();
     const controller = new AbortController();
-    const forwardAbort = () => controller.abort();
-    input.signal?.addEventListener("abort", forwardAbort, { once: true });
-    const result = await new Promise<SubagentReceipt>((resolve) => {
-      const pending: PendingSubagent = { receipt, envelopeId: "", controller, resolve };
-      this.active.set(receipt.id, pending);
-      void this.persist();
-      void this.dispatch(pending, input).catch((error) => {
-        this.resolvePending(pending, this.finish(receipt, "failed", error instanceof Error ? error.message : String(error)));
+    const signals = [controller.signal, this.shutdown.signal];
+    if (input.signal) signals.push(input.signal);
+    const signal = AbortSignal.any(signals);
+    let settle!: (result: SubagentReceipt) => void;
+    const completion = new Promise<SubagentReceipt>(resolve => { settle = resolve; });
+    const pending: PendingSubagent = { receipt, envelopeId: "", controller, resolve: settle };
+    this.active.set(receipt.id, pending);
+    pending.finished = this.runRequest(pending, input, signal, completion);
+    return pending.finished;
+  }
+
+  private async runRequest(pending: PendingSubagent, input: SubagentRequest, signal: AbortSignal, completion: Promise<SubagentReceipt>): Promise<SubagentReceipt> {
+    const { receipt } = pending;
+    let release: (() => void) | undefined;
+    let result: SubagentReceipt | undefined;
+    const stop = () => { void this.stopRun(pending).catch(() => {}); };
+    signal.addEventListener("abort", stop, { once: true });
+    try {
+      await this.persist();
+      signal.throwIfAborted();
+      const authorization = this.options.permission.begin({
+        sessionId: input.parentSessionId,
+        runId: receipt.id,
+        permissionMode: input.permissionMode,
+        tool: { id: receipt.id, name: "subagent.delegate", summary: input.prompt, readOnly: false, scope: "computer" },
+        signal,
       });
-    });
-    input.signal?.removeEventListener("abort", forwardAbort);
-    this.release();
-    return result;
+      const resolution = await authorization.resolution;
+      signal.throwIfAborted();
+      if (!resolution.allowed) {
+        result = this.finish(receipt, "rejected", resolution.message);
+      } else {
+        release = await this.slots.acquire(signal);
+        signal.throwIfAborted();
+        receipt.status = "running";
+        receipt.updatedAt = this.now();
+        await this.persist();
+        signal.throwIfAborted();
+        try {
+          await this.dispatch(pending, input, signal);
+          result = await completion;
+        } catch (error) {
+          if (signal.aborted) throw error;
+          result = this.finish(receipt, "failed", errorMessage(error));
+        }
+      }
+      return result;
+    } catch (error) {
+      if (!signal.aborted) throw error;
+      result = this.finish(receipt, "cancelled", "子 Agent 已取消。");
+      return result;
+    } finally {
+      signal.removeEventListener("abort", stop);
+      this.active.delete(receipt.id);
+      if (result) {
+        this.recent.push(cloneJson(result));
+        if (this.recent.length > 20) this.recent.shift();
+      }
+      const saved = this.persist();
+      release?.();
+      await saved;
+    }
   }
 
   async cancel(id: string): Promise<boolean> {
     const pending = this.active.get(id);
     if (!pending) return false;
     pending.controller.abort();
-    if (pending.runId) await this.options.runtime.cancelRun(pending.runId);
-    this.resolvePending(pending, this.finish(pending.receipt, "cancelled", "子 Agent 已取消。"));
+    await this.stopRun(pending);
     return true;
   }
 
-  snapshot(): SubagentSnapshot {
-    return { maxConcurrent: this.maxConcurrent, active: [...this.active.values()].map((item) => clone(item.receipt)), recent: this.recent.map(clone) };
+  private async stopRun(pending: PendingSubagent): Promise<void> {
+    if (!pending.runId) return;
+    pending.stopped ??= this.options.runtime.cancelRun(pending.runId).then(() => {
+      pending.resolve(this.finish(pending.receipt, "cancelled", "子 Agent 已取消。"));
+    }, error => {
+      pending.resolve(this.finish(pending.receipt, "failed", errorMessage(error)));
+      throw error;
+    });
+    await pending.stopped;
   }
 
-  dispose(): void {
+  snapshot(): SubagentSnapshot {
+    return { maxConcurrent: this.slots.limit, active: [...this.active.values()].map((item) => cloneJson(item.receipt)), recent: this.recent.map(cloneJson) };
+  }
+
+  async dispose(): Promise<void> {
     this.unsubscribe?.();
     this.unsubscribe = undefined;
-    for (const pending of this.active.values()) pending.controller.abort();
+    this.shutdown.abort();
+    await Promise.all([...this.active.values()].map(request => request.finished));
   }
 
-  private async dispatch(pending: PendingSubagent, input: SubagentRequest): Promise<void> {
+  private async dispatch(pending: PendingSubagent, input: SubagentRequest, signal: AbortSignal): Promise<void> {
     const envelope = await this.options.coordination.delegateTask(
       input.parentSessionId,
       input.targetSessionId,
@@ -135,8 +182,9 @@ export class SubagentService {
       ?? this.options.runtime.listRuns(input.targetSessionId).find((run) => run.origin.envelopeId === envelope.id)?.runId;
     pending.receipt.runId = pending.runId;
     pending.receipt.updatedAt = this.now();
-    if (pending.controller.signal.aborted) {
-      await this.cancel(pending.receipt.id);
+    if (signal.aborted) {
+      await this.stopRun(pending);
+      pending.resolve(this.finish(pending.receipt, "cancelled", "子 Agent 已取消。"));
       return;
     }
     if (pending.earlyCompletion) {
@@ -144,7 +192,7 @@ export class SubagentService {
       return;
     }
     const terminal = this.options.runtime.listRuns(input.targetSessionId).find((run) => run.runId === pending.runId)?.status;
-    if (terminal === "cancelled") this.resolvePending(pending, this.finish(pending.receipt, "cancelled", "子 Agent 已取消。"));
+    if (terminal === "cancelled") pending.resolve(this.finish(pending.receipt, "cancelled", "子 Agent 已取消。"));
   }
 
   private onCompletion(completion: RunCompletion): void {
@@ -159,55 +207,17 @@ export class SubagentService {
 
   private resolveCompletion(pending: PendingSubagent, completion: RunCompletion): void {
     const status = completion.status === "completed" ? "completed" : completion.status === "cancelled" ? "cancelled" : "failed";
-    this.resolvePending(pending, this.finish(pending.receipt, status, status === "completed" ? undefined : `子 Agent ${status === "cancelled" ? "已取消" : "执行失败"}。`, completion.assistantText));
-  }
-
-  private resolvePending(pending: PendingSubagent, receipt: SubagentReceipt): void {
-    if (!this.active.delete(pending.receipt.id)) return;
-    this.recent.push(clone(receipt));
-    while (this.recent.length > 20) this.recent.shift();
-    pending.resolve(receipt);
-    void this.persist();
+    pending.resolve(this.finish(pending.receipt, status, status === "completed" ? undefined : `子 Agent ${status === "cancelled" ? "已取消" : "执行失败"}。`, completion.assistantText));
   }
 
   private finish(receipt: SubagentReceipt, status: SubagentReceipt["status"], error?: string, output?: string): SubagentReceipt {
     return { ...receipt, status, ...(error ? { error } : {}), ...(output ? { output } : {}), updatedAt: this.now() };
   }
 
-  private acquire(signal?: AbortSignal): Promise<void> {
-    if (this.active.size < this.maxConcurrent) return Promise.resolve();
-    return new Promise<void>((resolve, reject) => {
-      const waiter = () => {
-        signal?.removeEventListener("abort", abort);
-        resolve();
-      };
-      const abort = () => {
-        const index = this.waiters.indexOf(waiter);
-        if (index >= 0) this.waiters.splice(index, 1);
-        reject(new Error("子 Agent 等待已取消。"));
-      };
-      signal?.addEventListener("abort", abort, { once: true });
-      this.waiters.push(waiter);
-    });
+  private persist(): Promise<void> {
+    const store = this.options.persistence;
+    if (!store) return Promise.resolve();
+    const snapshot = this.snapshot();
+    return this.writes.run(() => store.save(snapshot));
   }
-
-  private release(): void {
-    this.waiters.shift()?.();
-  }
-
-  private async persistWith(receipt: SubagentReceipt): Promise<void> {
-    await this.options.persistence?.save({ maxConcurrent: this.maxConcurrent, active: [clone(receipt)], recent: this.recent.map(clone) });
-  }
-
-  private async persist(): Promise<void> {
-    await this.options.persistence?.save(this.snapshot());
-  }
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, Math.floor(value)));
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
 }

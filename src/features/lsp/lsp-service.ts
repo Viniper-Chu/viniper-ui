@@ -1,3 +1,4 @@
+import { cloneJson } from "../../core/json-snapshot";
 import { relative, resolve } from "node:path";
 import type * as TypeScript from "typescript";
 import { LspRequest, LspResult, LspSnapshot } from "../../core/lsp-contracts";
@@ -18,7 +19,7 @@ export class LspService {
   private state: LspSnapshot = { explicit: false, provider: "unavailable", status: "unavailable" };
 
   constructor(private readonly options: LspServiceOptions) { this.provider = options.localProvider ?? "typescript-javascript"; }
-  snapshot(): LspSnapshot { return clone(this.state); }
+  snapshot(): LspSnapshot { return cloneJson(this.state); }
 
   async navigate(input: LspRequest): Promise<LspResult> {
     if (!input.projectRoot.trim() || !input.path.trim()) return this.fail(input, "语义导航需要明确项目和相对路径。", "error");
@@ -108,8 +109,6 @@ function locations(projectRoot: string, entries: readonly TypeScript.DocumentSpa
 }
 
 function isScriptPath(path: string): boolean { return /\.(?:[cm]?js|jsx|tsx?)$/iu.test(path); }
-function clone<T>(value: T): T { return JSON.parse(JSON.stringify(value)) as T; }
-
 function loadTypeScript(): typeof TypeScript {
   try {
     return require("typescript") as typeof TypeScript;

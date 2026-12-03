@@ -1,5 +1,6 @@
+import { errorMessage } from "../../core/runtime-error-contracts";
 import { newId } from "../../core/ids";
-import { NotificationDelivery, NotificationInput, NotificationKind, NotificationRecord, NotificationSnapshot, SystemNotificationAdapter, SystemNotificationRequest } from "../../core/notification-contracts";
+import type { NotificationInput, NotificationKind, NotificationRecord, NotificationSnapshot, SystemNotificationAdapter } from "../../core/notification-contracts";
 export type { NotificationDelivery, NotificationInput, NotificationKind, NotificationRecord, NotificationSnapshot, SystemNotificationAdapter, SystemNotificationRequest } from "../../core/notification-contracts";
 
 const SYSTEM_KINDS = new Set<NotificationKind>(["completion", "failure", "approval-waiting", "delegation-result", "automated-result"]);
@@ -10,7 +11,7 @@ export class NotificationService {
   private notificationsEnabled = true;
   private soundEnabled = false;
 
-  constructor(private readonly options: { deliver: (request: SystemNotificationRequest) => Promise<void>; now?: () => number }) {
+  constructor(private readonly options: Partial<SystemNotificationAdapter> & { now?: () => number } = {}) {
     this.now = options.now ?? Date.now;
   }
 
@@ -28,7 +29,7 @@ export class NotificationService {
       read: false,
     };
     this.items.unshift(record);
-    if (SYSTEM_KINDS.has(input.kind) && this.notificationsEnabled) {
+    if (SYSTEM_KINDS.has(input.kind) && this.notificationsEnabled && this.options.deliver) {
       try {
         await this.options.deliver({
           title: input.title,
@@ -38,7 +39,7 @@ export class NotificationService {
         record.delivery = "sent";
       } catch (error) {
         record.delivery = "failed";
-        record.deliveryError = error instanceof Error ? error.message : String(error);
+        record.deliveryError = errorMessage(error);
       }
     }
     return structuredClone(record);

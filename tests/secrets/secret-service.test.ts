@@ -52,15 +52,35 @@ test("unavailable safe storage fails closed without accepting a secret", async (
   assert.equal(vault.values.size, 0);
 });
 
-test("desktop secret boundary exposes async safeStorage but no plaintext read IPC", async () => {
+test("desktop secret boundary exposes write/clear IPC without plaintext secret read IPC", async () => {
   const vaultSource = await readFile(join(process.cwd(), "src", "platform", "security", "safe-storage-secret-vault.ts"), "utf8");
-  const apiSource = await readFile(join(process.cwd(), "src", "platform", "desktop", "api-contract.ts"), "utf8");
-  const preloadSource = await readFile(join(process.cwd(), "src", "platform", "desktop", "preload.ts"), "utf8");
-  const mainSource = await readFile(join(process.cwd(), "src", "platform", "desktop", "main.ts"), "utf8");
+  const preloadSource = await readFile(join(process.cwd(), "resources", "viniper-ui", "desktop", "preload.js"), "utf8");
+  const mainSource = await readFile(join(process.cwd(), "resources", "viniper-ui", "desktop", "main.js"), "utf8");
   assert.match(vaultSource, /encryptStringAsync/u);
   assert.match(vaultSource, /decryptStringAsync/u);
-  assert.match(mainSource, /app\.setPath\("userData", workstationCompatibilityDataRoot\)/u);
-  assert.match(mainSource, /join\(dataRoot, "secrets\.enc\.json"\)/u);
-  assert.doesNotMatch(apiSource, /readSecret|getSecret|secretValue/u);
+  assert.match(preloadSource, /saveProviderSecret/u);
+  assert.match(preloadSource, /clearProviderSecret/u);
+  assert.match(mainSource, /viniper:save-provider-secret/u);
+  assert.match(mainSource, /encrypted-records/u);
   assert.doesNotMatch(preloadSource, /readSecret|getSecret|secretValue/u);
+});
+
+test("bound credentials permit identical host submissions, revoke replacement and serialize outstanding vault work", async () => {
+  const vault = new FakeVault(true);
+  const service = new SecretService({
+    isEncryptionAvailable: () => true, isConfigured: id => vault.isConfigured(id),
+    setSecret: async (id, value) => {
+      if (vault.values.get(id) === value) return "unchanged";
+      await vault.setSecret(id, value);
+    },
+    deleteSecret: id => vault.deleteSecret(id), readSecret: id => vault.readSecret(id),
+  }, new MemoryReferences(), () => 1);
+  const id = "provider.fixture";
+  await service.setSecret(id, "first"); const prior = service.bindReader(id);
+  await service.setSecret(id, "first"); assert.equal(await prior(), "first");
+  const rotate = service.setSecret(id, "second");
+  const stale = prior();
+  await rotate; assert.equal(await stale, null);
+  const fresh = service.bindReader(id); assert.equal(await fresh(), "second");
+  await service.deleteSecret(id); assert.equal(await fresh(), null);
 });

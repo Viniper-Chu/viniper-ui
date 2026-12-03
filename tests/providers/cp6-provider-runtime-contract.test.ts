@@ -3,7 +3,6 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SecretVault } from "../../src/core/ports";
-import { ProviderProfileCatalog } from "../../src/features/providers/provider-profile-catalog";
 import { ProviderRegistry } from "../../src/features/providers/provider-registry";
 import { ProviderSettingsService } from "../../src/features/providers/provider-settings-service";
 import { SecretService } from "../../src/features/secrets/secret-service";
@@ -87,7 +86,7 @@ async function withProviderFixture(
     const secrets = new SecretService(vault, store, () => 100);
     await secrets.initialize();
     const registry = new ProviderRegistry(1);
-    const service = new ProviderSettingsService(store, secrets, registry, new ProviderProfileCatalog(), () => 100, fetchImpl);
+    const service = new ProviderSettingsService(store, secrets, registry, { now: () => 100, fetchImpl });
     await service.initialize();
     await run({ service, registry });
   } finally {

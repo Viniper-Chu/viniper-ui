@@ -49,7 +49,7 @@ test("Viniper is the only advertised engine; archived engine-owned records remai
   }
 });
 
-test("native Harness permission control maps stable native sessions before resolving", async () => {
+test("native Harness retains required permission fields and the host review budget", async () => {
   const bridgePath = resolve(
     process.cwd(),
     "resources",
@@ -57,8 +57,6 @@ test("native Harness permission control maps stable native sessions before resol
     "harness_runtime_bridge.js",
   );
   const bridge = await readFile(bridgePath, "utf8");
-  assert.match(bridge, /const mapped = mappedHarnessSession\(sessionId\)/u);
-  assert.match(bridge, /resolveToolApproval\(harnessSessionId, runId, callId, decision\)/u);
   assert.match(bridge, /permission resolve requires session_id, run_id and call_id/u);
   assert.match(bridge, /VINIPER_HARNESS_REVIEW_PROVIDER_LIMIT/u);
   assert.match(bridge, /providerRequestLimits:\s*\{ review: reviewProviderLimit \}/u);

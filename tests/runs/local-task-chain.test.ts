@@ -1,3 +1,4 @@
+import { NodeAgentFiles } from "../../src/platform/filesystem/node-agent-files";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join } from "node:path";
@@ -12,7 +13,7 @@ import { createRuntimeFixture, waitFor } from "./runtime-fixture";
 for (const maxIterations of [96, "unlimited"] as const) test(`local Runtime ${maxIterations} follows real file dependencies, stops repeated reads and can be cancelled`, async () => {
   const length = maxIterations === "unlimited" ? 100 : 13;
   const registry = new ProviderRegistry(0, []), tools = new ToolRegistry();
-  for (const tool of createFileTools({ open: async (path) => ({ ok: true, path }) })) tools.register(tool);
+  for (const tool of createFileTools({ open: async (path) => ({ ok: true, path }) }, new NodeAgentFiles())) tools.register(tool);
   const requests: ProviderRequest[] = [];
   const policy: LocalAgentPolicy = { endpoint: "http://127.0.0.1:18080/v1", model: "demo-default", contextTokens: 16384,
     compactAtTokens: 12288, outputTokens: 4096, maxIterations, defaultReasoning: "medium", reasoningBudgets: { medium: 512 },

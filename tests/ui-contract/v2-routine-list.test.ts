@@ -1,33 +1,38 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import test from "node:test";
-import vm from "node:vm";
+const {loadTasks, taskAction} = require(resolve("resources/viniper-ui/static/v2/tasks.js"));
+const {ui} = require(resolve("resources/viniper-ui/static/v2/ui.js"));
 
-const source = readFileSync("resources/viniper-ui/static/v2/tasks.js", "utf8").replace(/^import .*;$/gm, "").replace(/\bexport /g, "");
-
-test("routine labels preserve unsupported calendar semantics and distinguish weekday from month day", () => {
-  const ctx = vm.createContext({});
-  vm.runInContext(source, ctx);
+test("routine labels preserve unsupported calendar semantics and distinguish weekday from month day", async (t) => {
+  const nodes: Record<string, any> = Object.fromEntries(
+    ["#task-search", "#goal-count", "#schedule-count", "#goal-list", "#schedule-list"].map(id => [id, {value: ""}])
+  );
+  Object.assign(globalThis, { document: {querySelector: (id: string) => nodes[id], querySelectorAll: () => []} });
+  let expression = "";
+  t.mock.method(globalThis, "fetch", async (path: string) => Response.json(path.includes("/goals")
+    ? {goals: []} : {schedules: [{id: "example", name: "任务", cron: expression}]}));
   for (const [cron, label] of [
     ["5 8 * * 0", "每周日 08:05"], ["5 8 * * 7", "每周日 08:05"],
     ["15 8 1 * *", "每月 1 日 08:15"], ["15 8 1 1 *", "每年 1 月 1 日 08:15"],
     ["7 17 * * 1-5", "工作日 17:07"], ["0 9 1 * 1", "0 9 1 * 1"], ["*/10 * * * *", "*/10 * * * *"],
-  ]) assert.equal(ctx.cadence({ cron }), label);
+  ]) {
+    expression = cron;
+    await loadTasks();
+    assert.ok(nodes["#schedule-list"].innerHTML.includes(`<small>${label}</small>`), cron);
+  }
 });
 
-test("a pending schedule change is sent only once and a failed change can be retried", async () => {
+test("a pending schedule change is sent only once and a failed change can be retried", async (t) => {
   const calls: string[] = [];
   let resolve!: () => void, reject!: (e: Error) => void;
-  const ctx = vm.createContext({
-    state: { view: "chat" }, CSS: { escape: (s: string) => s }, document: { querySelector: () => null },
-    ui: { toast: () => {} },
-    api: (_path: string, opts: {body: {action: string}}) => {
-      calls.push(opts.body.action);
-      return new Promise<void>((ok, fail) => { resolve = ok; reject = fail; });
-    },
+  Object.assign(globalThis, {CSS: {escape: (id: string) => id}, document: {querySelector: () => null}});
+  ui.toast = () => {};
+  t.mock.method(globalThis, "fetch", (_path: string, opts: RequestInit) => {
+    calls.push(JSON.parse(String(opts.body)).action);
+    return new Promise<Response>((ok, fail) => { resolve = () => ok(Response.json({})); reject = fail; });
   });
-  vm.runInContext(source, ctx);
-  const action = () => ctx.taskAction("pause", undefined, "only-this-job");
+  const action = () => taskAction("pause", undefined, "only-this-job");
   const first = action();
   await action();
   assert.deepEqual(calls, ["pause"]);

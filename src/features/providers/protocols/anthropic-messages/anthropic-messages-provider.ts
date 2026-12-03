@@ -1,3 +1,5 @@
+import { decodeToolArguments, initialToolArguments } from "../shared/tool-arguments";
+import { cloneJson } from "../../../../core/json-snapshot";
 import { cloudEffort } from "../shared/cloud-effort";
 import { deepSeekEffort } from "../shared/deepseek-effort";
 import {
@@ -10,17 +12,16 @@ import {
 import { projectCachePolicy } from "../../cache-policies/provider-cache-policy";
 import { ModelProvider } from "../../model-provider";
 import { isProviderCapabilityEnabled } from "../../provider-capabilities";
-import { ProviderTransport } from "../shared/provider-transport";
+import { ProviderTransport, ProviderTransportError } from "../shared/provider-transport";
 import {
   descriptorFor,
   numberOrNull,
   numberOrZero,
-  parseArguments,
   ProtocolProviderOptions,
   stableInstructions,
   usage,
 } from "../shared/protocol-helpers";
-import { readSseFrames } from "../shared/sse";
+import { decodeProviderFrame, readSseFrames } from "../shared/sse";
 import { createToolNameProjection, ToolNameProjection } from "../shared/tool-name-projection";
 import { recoverDanglingToolCalls } from "../../../runs/provider-history-recovery";
 
@@ -51,9 +52,16 @@ export class AnthropicMessagesProvider implements ModelProvider {
     let reasoningText = "";
     let usageRecord: AnthropicUsage = {};
     for await (const frame of readSseFrames(response.body, signal)) {
-      if (!frame.data || frame.data === "[DONE]") continue;
-      const payload = JSON.parse(frame.data) as AnthropicEvent;
+      const payload = decodeProviderFrame<AnthropicEvent>(frame);
+      if (!payload) continue;
       const eventType = payload.type ?? frame.event;
+      if (eventType === "message_delta") {
+        const reason = payload.delta?.stop_reason;
+        if (reason === "max_tokens") yield { kind: "response.incomplete", reason: "output-limit" };
+        if (reason === "pause_turn" || reason === "model_context_window_exceeded" || reason === "refusal") {
+          throw new ProviderTransportError("stream-error");
+        }
+      }
       if (eventType === "message_start" && payload.message?.usage) usageRecord = { ...usageRecord, ...payload.message.usage };
       if (eventType === "message_delta" && payload.usage) usageRecord = { ...usageRecord, ...payload.usage };
 
@@ -61,8 +69,8 @@ export class AnthropicMessagesProvider implements ModelProvider {
         const index = payload.index ?? blocks.size;
         blocks.set(index, {
           index,
-          raw: clone(payload.content_block),
-          argumentsText: argumentsText(payload.content_block.input),
+          raw: cloneJson(payload.content_block),
+          argumentsText: initialToolArguments(payload.content_block.input),
           emitted: false,
         });
       }
@@ -170,7 +178,7 @@ export function sanitizeAnthropicHistory(history: ProviderHistoryEntry[]): Provi
       closePending();
       const items = entry.items.filter(isAnthropicHistoryItem);
       if (items.length === 0) continue;
-      projected.push({ ...clone(entry), items });
+      projected.push({ ...cloneJson(entry), items });
       pendingCalls = new Map(toolCallsFromItems(items));
       continue;
     }
@@ -180,12 +188,12 @@ export function sanitizeAnthropicHistory(history: ProviderHistoryEntry[]): Provi
         item.type === "tool-result" && pendingCalls.has(item.callId));
       if (results.length === 0) continue;
       for (const result of results) pendingCalls.delete(result.callId);
-      projected.push({ ...clone(entry), items: results });
+      projected.push({ ...cloneJson(entry), items: results });
       continue;
     }
     closePending();
     const items = entry.items.filter(isAnthropicHistoryItem);
-    if (items.length > 0) projected.push({ ...clone(entry), items });
+    if (items.length > 0) projected.push({ ...cloneJson(entry), items });
   }
   closePending();
   return projected;
@@ -248,7 +256,7 @@ function anthropicMessages(history: ProviderHistoryEntry[], toolNames: ToolNameP
     const opaqueBlocks = entry.items.filter((item): item is ProviderModelStepItem =>
       item.type === "provider-step" && item.protocol === "anthropic-messages");
     if (opaqueBlocks.length) {
-      messages.push({ role: "assistant", content: opaqueBlocks.map((item) => clone(item.step)) });
+      messages.push({ role: "assistant", content: opaqueBlocks.map((item) => cloneJson(item.step)) });
       continue;
     }
     const content: Array<Record<string, unknown>> = [];
@@ -276,6 +284,7 @@ interface AnthropicEvent {
   usage?: AnthropicUsage;
   content_block?: Record<string, unknown> & { type?: unknown; id?: unknown; name?: unknown; input?: unknown };
   delta?: {
+    stop_reason?: string | null;
     type?: string;
     text?: string;
     thinking?: string;
@@ -293,14 +302,10 @@ interface AnthropicBlockAccumulator {
 }
 
 function eventsForBlock(block: AnthropicBlockAccumulator, toolNames: ToolNameProjection): ProviderEvent[] {
-  const raw = clone(block.raw);
+  const raw = cloneJson(block.raw);
   if (raw.type === "tool_use") {
-    const parsed = block.argumentsText
-      ? parseArguments(block.argumentsText)
-      : raw.input && typeof raw.input === "object"
-        ? raw.input as Record<string, unknown>
-        : {};
-    raw.input = clone(parsed);
+    const decoded = decodeToolArguments(block.argumentsText);
+    raw.input = cloneJson(decoded.arguments);
     const callId = typeof raw.id === "string" && raw.id ? raw.id : `anthropic-tool-${block.index}`;
     return [
       { kind: "model-step.completed", item: opaqueBlock(raw) },
@@ -310,8 +315,8 @@ function eventsForBlock(block: AnthropicBlockAccumulator, toolNames: ToolNamePro
           type: "tool-call",
           callId,
           name: typeof raw.name === "string" ? toolNames.toCanonical(raw.name) : "",
-          argumentsText: block.argumentsText || JSON.stringify(parsed),
-          arguments: parsed,
+          argumentsText: block.argumentsText || "{}",
+          ...decoded,
           protocolItemId: callId,
         },
       },
@@ -326,11 +331,6 @@ function opaqueBlock(step: Record<string, unknown>): ProviderModelStepItem {
 
 function appendString(target: Record<string, unknown>, key: string, delta: string): void {
   target[key] = `${typeof target[key] === "string" ? target[key] : ""}${delta}`;
-}
-
-function argumentsText(value: unknown): string {
-  if (typeof value === "string") return value;
-  return value && typeof value === "object" && Object.keys(value as object).length ? JSON.stringify(value) : "";
 }
 
 function mapAnthropicUsage(value: AnthropicUsage) {
@@ -349,8 +349,4 @@ function mapAnthropicUsage(value: AnthropicUsage) {
     toolUse: 0,
     total: input + output,
   });
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
 }

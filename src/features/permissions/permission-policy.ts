@@ -1,3 +1,6 @@
+import { projectRootKey, sameProjectRoot } from "../../core/project-root";
+import { SerialOperations } from "../../core/serial-operations";
+import { cloneJson } from "../../core/json-snapshot";
 import { PermissionMode, ToolRequest } from "../../core/contracts";
 import { newId } from "../../core/ids";
 import { PermissionAccessPersistence } from "../../core/ports";
@@ -130,14 +133,16 @@ interface ActiveRunGrant extends PendingRunGrant {
 export class PermissionPolicy {
   private readonly rememberedTools = new Set<string>();
   private rememberedInitialized = false;
-  private grantWrites: Promise<void> = Promise.resolve();
+  private readonly accessWrites = new SerialOperations();
+  private unsavedRevocation = false;
+  private readonly grantWrites = new SerialOperations();
   private readonly pending = new Map<string, PendingAuthorization>();
   private readonly resolved: ToolApprovalResolutionRecord[] = [];
   private readonly pendingRunGrants = new Map<string, PendingRunGrant>();
-  private readonly activeRunGrants = new Map<string, ActiveRunGrant>();
+  private readonly activeRunGrants = new Map<string, ActiveRunGrant | null>();
   private readonly runtimeSessionGrants = new Map<string, PendingRunGrant>();
-  private readonly trustedProjectRoots = new Map<string, string>();
-  private initialized = false;
+  private trustedProjectRoots = new Map<string, string>();
+  private initialization?: Promise<void>;
 
   constructor(
     private readonly approvalHostMode: ApprovalHostMode = "interactive",
@@ -146,27 +151,37 @@ export class PermissionPolicy {
     private readonly rememberedAccess?: RememberedAccessStore,
   ) {}
 
-  async initialize(): Promise<void> {
-    if (this.initialized) return;
-    for (const root of await (this.persistence?.loadTrustedProjectRoots() ?? Promise.resolve([]))) {
-      if (root.trim()) this.trustedProjectRoots.set(normalizePath(root), root.trim());
+  initialize(): Promise<void> {
+    this.initialization ??= this.loadGrants().catch(error => {
+      this.initialization = undefined;
+      throw error;
+    });
+    return this.initialization;
+  }
+
+  private async loadGrants(): Promise<void> {
+    const roots = await this.persistence?.loadTrustedProjectRoots() ?? [];
+    const grants = await this.rememberedAccess?.load();
+    for (const root of roots) {
+      if (root.trim()) this.trustedProjectRoots.set(projectRootKey(root), root);
     }
-    this.initialized = true;
-    if (this.rememberedAccess) {
-      const grants = await this.rememberedAccess.load();
-      this.rememberedInitialized = grants !== undefined;
-      for (const grant of grants ?? []) this.rememberedTools.add(grant);
-    }
+    this.rememberedInitialized = grants !== undefined;
+    for (const grant of grants ?? []) this.rememberedTools.add(grant);
   }
 
   /** One migration for capabilities explicitly authorized by this desktop user.
    * Later tools and wider scopes must obtain their own remembered grant. */
   async authorizeInitialTools(tools: Array<Pick<ToolRequest, "name" | "scope" | "readOnly" | "authorizationIdentity">>): Promise<void> {
-    if (!this.rememberedAccess || this.rememberedInitialized) return;
+    const store = this.rememberedAccess;
+    if (!store) return;
     const keys = tools.map(toolAuthorizationKey);
-    await this.rememberedAccess.save(keys);
-    keys.forEach(key => this.rememberedTools.add(key));
-    this.rememberedInitialized = true;
+    await this.grantWrites.run(async () => {
+      await this.initialize();
+      if (this.rememberedInitialized) return;
+      await store.save(keys);
+      keys.forEach(key => this.rememberedTools.add(key));
+      this.rememberedInitialized = true;
+    });
   }
 
   async setAccess(
@@ -174,41 +189,41 @@ export class PermissionPolicy {
     projectRoot: string | undefined,
     selection: PermissionAccessSelection,
   ): Promise<boolean> {
-    this.pendingRunGrants.delete(sessionId);
-    this.runtimeSessionGrants.delete(sessionId);
-    if (projectRoot) this.trustedProjectRoots.delete(normalizePath(projectRoot));
+    if ((selection === "project-trusted" || selection === "project-run") && !projectRoot) return false;
+    return this.accessWrites.run(async () => {
+      this.pendingRunGrants.delete(sessionId);
+      this.runtimeSessionGrants.delete(sessionId);
+      const key = projectRootKey(projectRoot ?? "");
+      const trust = selection === "project-trusted" ? projectRoot : undefined;
+      // A failed durable removal must not give the withdrawn grant to a new run in this process.
+      if (!trust && key && this.trustedProjectRoots.delete(key)) this.unsavedRevocation = true;
+      if (this.unsavedRevocation || (trust && this.trustedProjectRoots.get(key) !== trust)) {
+        const next = new Map(this.trustedProjectRoots);
+        if (trust) next.set(key, trust);
+        await this.persistence?.saveTrustedProjectRoots([...next.values()].sort((a, b) => a.localeCompare(b, "en")));
+        this.trustedProjectRoots = next;
+        this.unsavedRevocation = false;
+      }
 
-    switch (selection) {
-      case "standard":
-        break;
-      case "project-run":
-        if (!projectRoot) return false;
-        this.pendingRunGrants.set(sessionId, {
-          sessionId,
-          level: "project-full",
-          projectRoot: normalizePath(projectRoot),
-        });
-        break;
-      case "project-trusted":
-        if (!projectRoot) return false;
-        this.trustedProjectRoots.set(normalizePath(projectRoot), projectRoot);
-        break;
-      case "computer-run":
+      if (selection === "project-run") {
+        this.pendingRunGrants.set(sessionId, { sessionId, level: "project-full", projectRoot: key });
+      } else if (selection === "computer-run") {
         this.pendingRunGrants.set(sessionId, { sessionId, level: "computer-full" });
-        break;
-      case "computer-runtime":
+      } else if (selection === "computer-runtime") {
         this.runtimeSessionGrants.set(sessionId, { sessionId, level: "computer-full" });
-        break;
-    }
-    await this.persistTrustedProjects();
-    return true;
+      }
+      return true;
+    });
   }
 
   freezeRun(sessionId: string, runId: string, projectRoot?: string): void {
+    if (this.activeRunGrants.has(runId)) return;
+    // Absence at start is a frozen choice too. Later project settings apply to later runs.
+    this.activeRunGrants.set(runId, null);
     const pending = this.pendingRunGrants.get(sessionId);
     if (pending) {
       this.pendingRunGrants.delete(sessionId);
-      if (pending.level === "project-full" && !samePath(pending.projectRoot, projectRoot)) return;
+      if (pending.level === "project-full" && !sameProjectRoot(pending.projectRoot, projectRoot)) return;
       this.activeRunGrants.set(runId, { ...pending, runId });
       return;
     }
@@ -217,12 +232,12 @@ export class PermissionPolicy {
       this.activeRunGrants.set(runId, { ...runtime, runId });
       return;
     }
-    if (projectRoot && this.trustedProjectRoots.has(normalizePath(projectRoot))) {
+    if (projectRoot && this.trustedProjectRoots.has(projectRootKey(projectRoot))) {
       this.activeRunGrants.set(runId, {
         sessionId,
         runId,
         level: "project-full",
-        projectRoot: normalizePath(projectRoot),
+        projectRoot: projectRootKey(projectRoot),
       });
     }
   }
@@ -273,7 +288,7 @@ export class PermissionPolicy {
     const engineId = sessionAgentEngine(input.engineId ?? engineScopeOf(input.runId) ?? engineScopeOf(input.sessionId));
     const key = approvalKey(engineId, input.sessionId, input.runId, input.tool.id);
     const existing = this.pending.get(key);
-    if (existing) return { state: "pending", request: clone(existing.request), resolution: existing.resolution };
+    if (existing) return { state: "pending", request: cloneJson(existing.request), resolution: existing.resolution };
     const rawApprovalId = newId("approval");
     const approvalId = engineScopedId(engineId, "approval", rawApprovalId);
     const startedAt = this.now();
@@ -311,7 +326,7 @@ export class PermissionPolicy {
       removeAbortListener: () => input.signal.removeEventListener("abort", abort),
     });
     if (input.signal.aborted) abort();
-    return { state: "pending", request: clone(request), resolution };
+    return { state: "pending", request: cloneJson(request), resolution };
   }
 
   resolve(sessionId: string, runId: string, callId: string, decision: ToolApprovalDecision): boolean {
@@ -331,31 +346,28 @@ export class PermissionPolicy {
   async resolveRemembered(sessionId: string, runId: string, callId: string, decision: ToolApprovalDecision): Promise<boolean> {
     if (decision !== "allow-always") return this.resolve(sessionId, runId, callId, decision);
     if (!this.rememberedAccess) return false;
-    let resolved = false;
-    const operation = this.grantWrites.then(async () => {
+    return this.grantWrites.run(async () => {
       const entry = [...this.pending.entries()].find(([, item]) => item.request.sessionId === sessionId && item.request.runId === runId && item.request.callId === callId);
-      if (!entry) return;
+      if (!entry) return false;
       const [key, pending] = entry;
       const grants = [...new Set([...this.rememberedTools, pending.grantKey])];
       await this.rememberedAccess!.save(grants);
       this.rememberedTools.add(pending.grantKey);
-      resolved = this.finish(key, { allowed: true, reason: "remembered-access" });
+      this.rememberedInitialized = true;
+      return this.finish(key, { allowed: true, reason: "remembered-access" });
     });
-    this.grantWrites = operation.catch(() => {});
-    await operation;
-    return resolved;
   }
 
   snapshot(): PermissionSnapshot {
     return {
       approvalHostMode: this.approvalHostMode,
       pending: [...this.pending.values()]
-        .map((entry) => clone(entry.request))
+        .map((entry) => cloneJson(entry.request))
         .sort((left, right) => left.createdAt - right.createdAt),
-      resolved: this.resolved.map((record) => clone(record)),
+      resolved: this.resolved.map((record) => cloneJson(record)),
       access: {
         pendingRuns: [...this.pendingRunGrants.values()].map((grant) => snapshotGrant(grant, "run")),
-        activeRuns: [...this.activeRunGrants.values()].map((grant) => snapshotGrant(grant, "run")),
+        activeRuns: [...this.activeRunGrants.values()].filter(grant => grant !== null).map(grant => snapshotGrant(grant, "run")),
         runtimeSessions: [...this.runtimeSessionGrants.values()].map((grant) => snapshotGrant(grant, "runtime")),
         trustedProjects: [...this.trustedProjectRoots.values()].sort((left, right) => left.localeCompare(right, "en")),
       },
@@ -376,19 +388,13 @@ export class PermissionPolicy {
 
   private effectiveAccess(sessionId: string, runId: string, projectRoot?: string): EffectiveAccess | undefined {
     const run = this.activeRunGrants.get(runId);
-    if (run?.sessionId === sessionId) return { level: run.level, projectRoot: run.projectRoot };
+    if (run !== undefined) return run?.sessionId === sessionId ? run : undefined;
     const runtime = this.runtimeSessionGrants.get(sessionId);
     if (runtime) return { level: runtime.level, projectRoot: runtime.projectRoot };
-    if (projectRoot && this.trustedProjectRoots.has(normalizePath(projectRoot))) {
-      return { level: "project-full", projectRoot: normalizePath(projectRoot) };
+    if (projectRoot && this.trustedProjectRoots.has(projectRootKey(projectRoot))) {
+      return { level: "project-full", projectRoot: projectRootKey(projectRoot) };
     }
     return undefined;
-  }
-
-  private async persistTrustedProjects(): Promise<void> {
-    await this.persistence?.saveTrustedProjectRoots(
-      [...this.trustedProjectRoots.values()].sort((a, b) => a.localeCompare(b, "en")),
-    );
   }
 
   private finish(key: string, resolution: ToolAuthorizationResolution): boolean {
@@ -428,17 +434,4 @@ function snapshotGrant(
     level: grant.level,
     duration,
   };
-}
-
-function normalizePath(value: string): string {
-  const trimmed = value.trim().replace(/[\\/]+$/u, "");
-  return process.platform === "win32" ? trimmed.toLocaleLowerCase("en-US") : trimmed;
-}
-
-function samePath(left: string | undefined, right: string | undefined): boolean {
-  return Boolean(left && right && normalizePath(left) === normalizePath(right));
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
 }

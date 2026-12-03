@@ -2,7 +2,11 @@ import { PermissionMode, SessionSnapshot } from "../../core/contracts";
 import { newId } from "../../core/ids";
 import { buildCachePlan } from "../cache/cache-plan";
 import { AgentEngineId, DEFAULT_AGENT_ENGINE } from "../../core/agent-engine-contracts";
-import { engineScopedId } from "../../core/engine-identity";
+import { engineScopedId, requireEngineOwnership } from "../../core/engine-identity";
+
+export function newSessionId(engineId: AgentEngineId): string {
+  return engineScopedId(engineId, "session", newId("session"));
+}
 
 export function createSessionSnapshot(
   workingDirectory: string,
@@ -11,10 +15,11 @@ export function createSessionSnapshot(
   permissionMode: PermissionMode = "auto",
   projectAccess?: SessionSnapshot["projectAccess"],
   engineId: AgentEngineId = DEFAULT_AGENT_ENGINE,
+  reservedId?: string,
 ): SessionSnapshot {
   const claudeCode = engineId === "claude-code";
   return {
-    id: engineScopedId(engineId, "session", newId("session")),
+    id: reservedId === undefined ? newSessionId(engineId) : requireEngineOwnership(engineId, reservedId),
     title: "新建 Agent 会话",
     workingDirectory,
     engineId,

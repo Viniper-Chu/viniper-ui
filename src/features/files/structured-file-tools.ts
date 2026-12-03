@@ -1,3 +1,4 @@
+import { errorMessage } from "../../core/runtime-error-contracts";
 import { isAbsolute, resolve } from "node:path";
 import { ToolRequest } from "../../core/contracts";
 import { JsonSchema } from "../../core/provider-contracts";
@@ -66,7 +67,7 @@ class StructuredFileTool implements ToolExecutor {
       const data = await this.options.execute(this.operation, input, context.signal);
       return this.result(request, data);
     } catch (error) {
-      return { ...this.result(request, { ok: false, error: error instanceof Error ? error.message : String(error) }), cancelled: context.signal.aborted };
+      return { ...this.result(request, { ok: false, error: errorMessage(error) }), cancelled: context.signal.aborted };
     }
   }
 

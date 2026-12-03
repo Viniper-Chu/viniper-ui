@@ -1,3 +1,4 @@
+import { NodeAgentFiles } from "../../src/platform/filesystem/node-agent-files";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -12,7 +13,7 @@ test("document workflows keep inspection read-only, render in task maintenance, 
   const root = await mkdtemp(join(maintenance, "document-scope-"));
   const calls: Array<{ operation: string; input: Record<string, unknown> }> = [];
   const host = { available: () => true, async execute(operation: "handout" | "pdf", input: Record<string, unknown>) { calls.push({ operation, input }); return { success: true }; } };
-  const tools = createDocumentWorkflowTools(host), context = { sessionId: "s", runId: "run-1", taskDirectory: root, signal: new AbortController().signal };
+  const tools = createDocumentWorkflowTools(host, new NodeAgentFiles()), context = { sessionId: "s", runId: "run-1", taskDirectory: root, signal: new AbortController().signal };
   const call = async (name: string, input: Record<string, unknown>) => {
     const tool = tools.find(t => t.name === name)!;
     return tool.execute({ id: name, name, input, readOnly: tool.readOnly, scope: "computer", summary: name }, context);
@@ -25,6 +26,11 @@ test("document workflows keep inspection read-only, render in task maintenance, 
     assert.ok(String(calls[1].input.output_dir).startsWith(join(root, "编译维护", "PDF检查", "run-1")));
     const denied = await call("file.math.handout", { directory: maintenance });
     assert.equal(denied.isError, true); assert.equal(calls.length, 2);
+    const ordinary = join(root, "题干.txt");
+    await writeFile(ordinary, "已存在的题干");
+    assert.equal((await call("file.math.handout", { directory: ordinary, questions: [] })).isError, true);
+    assert.equal((await call("file.math.handout", { questions_file: root, expected_question_count: 1 })).isError, true);
+    assert.equal(calls.length, 2);
     await call("file.math.handout", { directory: ".", questions: [] });
     assert.equal(calls[2].input.directory, root);
     assert.equal(tools[0].resourceClaims!({ id: "h", name: "file.math.handout", input: { directory: "." }, readOnly: false, scope: "computer", summary: "create" }, context)[0].key, root);
@@ -35,7 +41,7 @@ test("document workflows keep inspection read-only, render in task maintenance, 
     assert.ok(relevantFileTools("制作师生讲义.pdf", descriptors).some(t => t.name === "file.math.handout"));
     assert.deepEqual(relevantFileTools("检查资料.db中名称为O'Brien的讲义的note", descriptors).map(t => t.name), ["file.read"]);
     assert.deepEqual(toolsForCurrentTurn("只用 file.read 检查讲义.pdf", relevantFileTools("讲义.pdf", descriptors)).map(t => t.name), ["file.read"]);
-    assert.deepEqual(createDocumentWorkflowTools({ ...host, available: () => false }), []);
+    assert.deepEqual(createDocumentWorkflowTools({ ...host, available: () => false }, new NodeAgentFiles()), []);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
@@ -59,7 +65,7 @@ test("file-backed math requests keep complete input on disk, require the planned
   const root = await mkdtemp(join(process.cwd(), "codex", "运行残留", "document-request-"));
   const source = join(root, "完整题解.jsonl");
   const calls: Record<string, unknown>[] = [];
-  const tool = createDocumentWorkflowTools({ available: op => op === "handout", execute: async (_, input) => { calls.push(input); return { success: true }; } })[0];
+  const tool = createDocumentWorkflowTools({ available: op => op === "handout", execute: async (_, input) => { calls.push(input); return { success: true }; } }, new NodeAgentFiles())[0];
   const context = { sessionId: "s", runId: "r", taskDirectory: root, signal: new AbortController().signal };
   const base = { title_tex: "完整题目", student_name: "学生", teacher_name: "教师", questions_file: source, expected_question_count: 19 };
   const invoke = (input: Record<string, unknown>) => tool.execute({ id: "call", name: tool.name, input, readOnly: false, scope: "computer", summary: "compile" }, context);

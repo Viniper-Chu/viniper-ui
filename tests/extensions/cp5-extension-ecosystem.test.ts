@@ -1,25 +1,13 @@
+import { requireExtensionEndpoint } from "../../src/features/extensions/extension-endpoint";
+import { MemoryExtensionStore } from "../fixtures/memory-extension-store";
 import assert from "node:assert/strict";
-import { cp, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { readdir, cp, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { ExtensionPersistence } from "../../src/core/ports";
-import { ExtensionPackageManager, assertLoopbackOnly } from "../../src/features/extensions/extension-package-manager";
+import { NodeExtensionPackages } from "../../src/platform/filesystem/node-extension-packages";
 import { ExtensionManager } from "../../src/features/extensions/extension-manager";
 import { ManagedPluginProcessHost } from "../../src/platform/process/managed-plugin-process";
-import { PersistedExtensionMetadata } from "../../src/core/extension-contracts";
 import { ToolRegistry } from "../../src/features/tools/tool-registry";
-
-class MemoryExtensionPersistence implements ExtensionPersistence {
-  value: PersistedExtensionMetadata = { enabledSkillsBySession: {} };
-
-  async loadExtensionMetadata(): Promise<PersistedExtensionMetadata> {
-    return structuredClone(this.value);
-  }
-
-  async saveExtensionMetadata(metadata: PersistedExtensionMetadata): Promise<void> {
-    this.value = structuredClone(metadata);
-  }
-}
 
 async function makeFixture(): Promise<{ root: string; packageRoot: string; cleanup(): Promise<void> }> {
   const root = await mkdtemp(join(process.cwd(), "codex", "运行残留", "cp5-extension-"));
@@ -48,8 +36,8 @@ async function makeFixture(): Promise<{ root: string; packageRoot: string; clean
 test("CP5 红测：受管暂存拒绝公网来源并校验本地清单", async () => {
   const fixture = await makeFixture();
   try {
-    const packages = new ExtensionPackageManager({ dataRoot: fixture.root });
-    assert.throws(() => assertLoopbackOnly("https://example.com/market.json"), /OUTBOUND_NETWORK_BLOCKED/u);
+    const packages = new NodeExtensionPackages({ dataRoot: fixture.root });
+    assert.throws(() => requireExtensionEndpoint("https://example.com/market.json"), /OUTBOUND_NETWORK_BLOCKED/u);
     await assert.rejects(
       packages.stage({ source: "community", location: "https://example.com/fixture.zip" }),
       /OUTBOUND_NETWORK_BLOCKED/u,
@@ -73,10 +61,9 @@ test("CP5 红测：受管暂存拒绝公网来源并校验本地清单", async (
 test("CP5 红测：未信任插件不执行，更新需确认且保留 current/previous，运行快照冻结", async () => {
   const fixture = await makeFixture();
   try {
-    const packages = new ExtensionPackageManager({ dataRoot: fixture.root });
-    const persistence = new MemoryExtensionPersistence();
+    const packages = new NodeExtensionPackages({ dataRoot: fixture.root });
+    const persistence = new MemoryExtensionStore();
     const manager = new ExtensionManager({
-      dataRoot: fixture.root,
       persistence,
       packages,
       processHost: new ManagedPluginProcessHost({ dataRoot: fixture.root }),
@@ -124,9 +111,8 @@ test("CP5 红测：未信任插件不执行，更新需确认且保留 current/p
     assert.equal((manager.snapshot().records ?? []).find((item) => item.id === "fixture.echo")?.current?.version, "1.0.0");
     assert.equal((await manager.executeTool("fixture.echo", "fixture.new", { text: "new tool during rollback" }, beforeRollback)).ok, true);
     const restarted = new ExtensionManager({
-      dataRoot: fixture.root,
       persistence,
-      packages: new ExtensionPackageManager({ dataRoot: fixture.root }),
+      packages: new NodeExtensionPackages({ dataRoot: fixture.root }),
       processHost: new ManagedPluginProcessHost({ dataRoot: fixture.root }),
     });
     await restarted.initialize();
@@ -142,9 +128,8 @@ test("CP5 红测：MCP 只有显式配置且仅接受 loopback，插件崩溃不
   const fixture = await makeFixture();
   try {
     const manager = new ExtensionManager({
-      dataRoot: fixture.root,
-      persistence: new MemoryExtensionPersistence(),
-      packages: new ExtensionPackageManager({ dataRoot: fixture.root }),
+      persistence: new MemoryExtensionStore(),
+      packages: new NodeExtensionPackages({ dataRoot: fixture.root }),
       processHost: new ManagedPluginProcessHost({ dataRoot: fixture.root }),
       mcpConnector: async (endpoint) => ({ endpoint, connected: true }),
     });
@@ -176,9 +161,8 @@ test("loopback MCP tools are projected into the host ToolRegistry and revoked on
   try {
     const registry = new ToolRegistry();
     const manager = new ExtensionManager({
-      dataRoot: fixture.root,
-      persistence: new MemoryExtensionPersistence(),
-      packages: new ExtensionPackageManager({ dataRoot: fixture.root }),
+      persistence: new MemoryExtensionStore(),
+      packages: new NodeExtensionPackages({ dataRoot: fixture.root }),
       processHost: new ManagedPluginProcessHost({ dataRoot: fixture.root }),
       toolRegistry: registry,
       mcpConnector: async () => ({
@@ -215,9 +199,8 @@ test("v13 受管插件工具投影进入 Provider schema，并按 run 版本冻�
   const fixture = await makeFixture();
   try {
     const manager = new ExtensionManager({
-      dataRoot: fixture.root,
-      persistence: new MemoryExtensionPersistence(),
-      packages: new ExtensionPackageManager({ dataRoot: fixture.root }),
+      persistence: new MemoryExtensionStore(),
+      packages: new NodeExtensionPackages({ dataRoot: fixture.root }),
       processHost: new ManagedPluginProcessHost({ dataRoot: fixture.root }),
     });
     await manager.initialize();
@@ -288,4 +271,77 @@ test("v13 受管插件工具投影进入 Provider schema，并按 run 版本冻�
   } finally {
     await fixture.cleanup();
   }
+});
+
+test("invalid staged copies are removed and trusted skills use the entry declared by their installed version", async () => {
+  const fixture = await makeFixture();
+  try {
+    const packages = new NodeExtensionPackages({dataRoot: fixture.root});
+    const manifest = {manifestVersion: 1, id: "math.practice", name: "数学练习", source: "local",
+      version: "1", kind: "skill", capabilities: [], entry: "guide/lesson.md"};
+    await writeFile(join(fixture.packageRoot, "extension.json"), JSON.stringify(manifest));
+    await assert.rejects(packages.stage({source: "local", location: fixture.packageRoot}));
+    assert.deepEqual(await readdir(join(fixture.root, "extensions/staging")), []);
+    await mkdir(join(fixture.packageRoot, "guide"));
+    await writeFile(join(fixture.packageRoot, manifest.entry), "核对端点");
+    const persistence = new MemoryExtensionStore();
+    const options = {packages, persistence, processHost: new ManagedPluginProcessHost({dataRoot:fixture.root})};
+    const manager = new ExtensionManager(options);
+    await manager.initialize();
+    const staged = await manager.stage({source:"local", location:fixture.packageRoot});
+    await manager.install(staged.stagingId);
+    await manager.trust(manifest.id, manifest.version);
+    await manager.setEnabled(manifest.id, true);
+    const restored = new ExtensionManager(options);
+    await restored.initialize();
+    assert.equal(restored.listSkillMetadata()[0].packagePath, join(staged.packagePath, manifest.entry));
+    assert.equal((await restored.loadSkill(manifest.id)).body, "核对端点");
+  } finally { await fixture.cleanup(); }
+});
+
+test("failed installation preserves the staged package and parallel writers retain each other's records", async t => {
+  const fixture = await makeFixture();
+  const persistence = new MemoryExtensionStore();
+  const packages = new NodeExtensionPackages({dataRoot: fixture.root});
+  const options = {packages, persistence, processHost: new ManagedPluginProcessHost({dataRoot:fixture.root})};
+  const left = new ExtensionManager(options), right = new ExtensionManager(options);
+  try {
+    await Promise.all([left.initialize(), right.initialize()]);
+    const stage = await left.stage({source: "local", location: fixture.packageRoot});
+    const failed = t.mock.method(persistence, "updateExtensionMetadata", async () => { throw new Error("fixture storage busy"); });
+    await assert.rejects(left.install(stage.stagingId), /storage busy/);
+    assert.equal(left.snapshot().records?.length, 0);
+    assert.equal(left.snapshot().staged?.[0]?.stagingId, stage.stagingId);
+    failed.mock.restore();
+    const newStage = await right.stage({source:"local", location:fixture.packageRoot, versionOverride:"2.0.0"});
+    const first = await left.install(stage.stagingId);
+    await Promise.all([left.trust(first.id, first.current!.version), right.configureMcp({id:"toolbox",endpoint:"http://127.0.0.1:1"})]);
+    const saved = await persistence.loadExtensionMetadata();
+    assert.equal(saved.records?.[0].trust, "trusted");
+    assert.equal(saved.staged?.[0].stagingId, newStage.stagingId);
+    assert.equal(saved.mcpConnections?.[0].id, "toolbox");
+  } finally { await left.dispose(); await right.dispose(); await fixture.cleanup(); }
+});
+
+test("late execution receipts belong to their installed version and concurrent successes count once each", async () => {
+  const fixture = await makeFixture();
+  const pending: Array<(result: {ok: true; value: string} | {ok: false; error: string}) => void> = [];
+  const manager = new ExtensionManager({packages: new NodeExtensionPackages({dataRoot:fixture.root}), persistence: new MemoryExtensionStore(),
+    processHost: {invoke: () => new Promise(resolve => pending.push(resolve)), dispose: async () => {}}});
+  try {
+    await manager.initialize();
+    const original = await manager.stage({source:"local", location:fixture.packageRoot});
+    const id = original.manifest.id;
+    await manager.install(original.stagingId); await manager.trust(id, original.manifest.version); await manager.setEnabled(id, true);
+    const oldRun = manager.execute(id, {});
+    const next = await manager.stage({source:"local", location:fixture.packageRoot, versionOverride:"2.0.0"});
+    await manager.requestUpdate(id, next.stagingId); await manager.confirmUpdate(id);
+    pending.shift()!({ok:false, error:"old version failed"});
+    assert.equal((await oldRun).ok, false);
+    assert.equal(manager.snapshot().records?.[0].status, "installed");
+    await manager.trust(id, "2.0.0"); await manager.setEnabled(id, true);
+    const runs = [manager.execute(id, {}), manager.execute(id, {})];
+    pending.splice(0).forEach(finish => finish({ok:true, value:"done"}));
+    assert.deepEqual((await Promise.all(runs)).map(run => run.executionCount), [1, 2]);
+  } finally { await manager.dispose(); await fixture.cleanup(); }
 });

@@ -40,3 +40,16 @@ test("failed durable grant writes keep the tool pending and do not execute or re
   assert.equal(await policy.resolveRemembered("s", "r", "write", "allow-always"), true);
   assert.equal((await pending.resolution).allowed, true);
 });
+
+test("interrupted startup retries the remembered store before deciding whether to seed it", async () => {
+  let reads = 0, saved = ["existing-grant"];
+  const policy = new PermissionPolicy("interactive", Date.now, undefined, {
+    load: async () => { if (++reads === 1) throw new Error("fixture interrupted load"); return saved.slice(); },
+    save: async next => { saved = next.slice(); },
+  });
+  await assert.rejects(policy.initialize(), /fixture interrupted load/);
+  await Promise.all([policy.initialize(), policy.initialize()]);
+  await policy.authorizeInitialTools([file]);
+  assert.equal(reads, 2);
+  assert.deepEqual(saved, ["existing-grant"]);
+});

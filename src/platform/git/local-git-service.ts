@@ -1,3 +1,4 @@
+import { sameProjectRoot } from "../../core/project-root";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { newId } from "../../core/ids";
@@ -12,6 +13,7 @@ import {
   GitStatusEntry,
   GitStatusResult,
   GitWorktreeResult,
+  uniqueRelativePaths,
 } from "../../features/git/contracts";
 
 const DEFAULT_DIFF_CHARS = 96 * 1024;
@@ -35,28 +37,44 @@ export class LocalGitService implements GitService {
 
   async status(repoRoot: string): Promise<GitStatusResult> {
     const topLevel = await this.run(repoRoot, ["rev-parse", "--show-toplevel"]);
-    if (!topLevel.ok || !samePath(topLevel.stdout.trim(), repoRoot)) {
+    const reportedRoot = topLevel.stdout.replace(process.platform === "win32" ? /\r?\n$/u : /\n$/u, "");
+    if (!topLevel.ok || !reportedRoot || !sameProjectRoot(resolve(reportedRoot), resolve(repoRoot))) {
       return { ok: true, isGit: false, clean: false, entries: [], error: "NOT_GIT" };
     }
-    const result = await this.run(repoRoot, ["status", "--porcelain=v1", "--branch", "--untracked-files=all"]);
+    const result = await this.run(repoRoot, ["status", "--porcelain=v1", "-z", "--branch", "--untracked-files=all"]);
     if (!result.ok) {
       if (result.message.includes("not a git repository") || result.message.includes("不是 git 仓库")) {
         return { ok: true, isGit: false, clean: false, entries: [], error: "NOT_GIT" };
       }
       return { ok: false, isGit: true, clean: false, entries: [], error: result.message };
     }
-    const lines = result.stdout.split(/\r?\n/u).filter(Boolean);
-    const branchLine = lines.find((line) => line.startsWith("## "));
-    const branch = branchLine?.slice(3).split("...")[0].trim() || undefined;
-    const entries = lines.filter((line) => !line.startsWith("## ")).map(parseStatusLine);
+    const records = result.stdout.split("\0");
+    const header = records[0]?.startsWith("## ") ? records.shift() : undefined;
+    const branch = header?.slice(3).split("...")[0].trim() || undefined;
+    const entries: GitStatusEntry[] = [];
+    for (let i = 0; i < records.length && records[i]; i++) {
+      const entry = parseStatusLine(records[i]);
+      entries.push(entry);
+      // In porcelain -z, a rename or copy gives the destination first and
+      // the original name as a second NUL-delimited field.
+      if (/[RC]/u.test(entry.status)) i++;
+    }
     return { ok: true, isGit: true, clean: entries.length === 0, branch, entries };
   }
 
   async diff(repoRoot: string, options: { maxChars?: number; cursor?: number } = {}): Promise<GitDiffResult> {
-    const result = await this.run(repoRoot, ["diff", "--no-ext-diff", "--binary", "--"]);
+    const result = await this.run(repoRoot, ["diff", "--no-ext-diff", "--binary", "--patch-with-raw", "-z", "--"]);
     if (!result.ok) return { ok: false, files: [], patch: "", truncated: false, error: result.message };
-    const patch = result.stdout;
-    const files = [...patch.matchAll(/^diff --git a\/(.+?) b\/(.+)$/gmu)].map((match) => match[2]);
+    // Raw records and the patch come from a single observation of the tree.
+    const boundary = result.stdout.indexOf("\0\0");
+    const patch = boundary < 0 ? result.stdout : result.stdout.slice(boundary + 2);
+    const records = boundary < 0 ? [] : result.stdout.slice(0, boundary).split("\0");
+    const files: string[] = [];
+    for (let i = 0; i < records.length;) {
+      const header = records[i++];
+      if (/ [RC]\d+$/u.test(header)) i++;
+      files.push(records[i++]);
+    }
     const cursor = Math.max(0, options.cursor ?? 0);
     const limit = Math.min(Math.max(options.maxChars ?? this.maxDiffChars, 1024), MAX_DIFF_CHARS);
     const visible = patch.slice(cursor, cursor + limit);
@@ -102,17 +120,18 @@ export class LocalGitService implements GitService {
     if (!message.trim()) return { ok: false, message, paths: [], error: "COMMIT_MESSAGE_REQUIRED" };
     const status = await this.status(repoRoot);
     if (!status.ok || !status.isGit) return { ok: false, message, paths: [], error: "NOT_GIT" };
-    const staged = await this.run(repoRoot, ["diff", "--cached", "--name-only"]);
+    const stagedNames = ["diff", "--cached", "--no-renames", "--name-only", "-z"];
+    const staged = await this.run(repoRoot, stagedNames);
     if (!staged.ok) return { ok: false, message, paths: [], error: staged.message };
-    const stagedPaths = staged.stdout.split(/\r?\n/u).filter(Boolean);
-    if (stagedPaths.some((path) => !owned.has(normalizeRelative(path)))) {
+    const stagedPaths = staged.stdout.split("\0").filter(Boolean);
+    if (stagedPaths.some((path) => !owned.has(path))) {
       return { ok: false, message, paths: [], error: "PRE_STAGED_PATH_NOT_OWNED" };
     }
-    const add = await this.run(repoRoot, ["add", "--", ...cleanPaths]);
+    const add = await this.run(repoRoot, ["--literal-pathspecs", "add", "--", ...cleanPaths]);
     if (!add.ok) return { ok: false, message, paths: [], error: add.message };
-    const cached = await this.run(repoRoot, ["diff", "--cached", "--name-only"]);
+    const cached = await this.run(repoRoot, stagedNames);
     if (!cached.ok) return { ok: false, message, paths: [], error: cached.message };
-    const cachedPaths = cached.stdout.split(/\r?\n/u).filter(Boolean).map(normalizeRelative);
+    const cachedPaths = cached.stdout.split("\0").filter(Boolean);
     if (cachedPaths.some((path) => !owned.has(path))) {
       return { ok: false, message, paths: [], error: "STAGED_PATH_NOT_OWNED" };
     }
@@ -203,7 +222,7 @@ function gitCommand(args: string[]): string | undefined {
 function parseStatusLine(line: string): GitStatusEntry {
   const index = line[0] ?? " ";
   const worktree = line[1] ?? " ";
-    const path = line.slice(3).replace(/^"|"$/u, "");
+  const path = line.slice(3);
   const status = `${index}${worktree}`;
   return { path, index, worktree, status, conflicted: ["DD", "AU", "UD", "UA", "DU", "AA", "UU"].includes(status) };
 }
@@ -212,17 +231,4 @@ function validateBranch(name: string): void {
   if (!SAFE_BRANCH.test(name) || name.startsWith("/") || name.endsWith("/") || name.includes("..")) {
     throw new Error("分支名不符合受管 Git 规则。");
   }
-}
-
-function uniqueRelativePaths(paths: string[]): string[] {
-  return [...new Set(paths.map(normalizeRelative).filter(Boolean))];
-}
-
-function normalizeRelative(path: string): string {
-  return path.trim().replaceAll("\\", "/").replace(/^\.\//u, "").replace(/^\/+|\/+$/gu, "");
-}
-
-function samePath(left: string, right: string): boolean {
-  return resolve(left).replace(/[\\/]+$/u, "").toLocaleLowerCase("en-US")
-    === resolve(right).replace(/[\\/]+$/u, "").toLocaleLowerCase("en-US");
 }

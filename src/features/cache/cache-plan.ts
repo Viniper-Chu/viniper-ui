@@ -1,3 +1,4 @@
+import { cloneJson } from "../../core/json-snapshot";
 import { CachePlan, CacheSegment, ContextProfile } from "../../core/contracts";
 import { LoadedSkill } from "../../core/extension-contracts";
 import { ProviderHistoryEntry, ProviderToolDefinition } from "../../core/provider-contracts";
@@ -71,8 +72,8 @@ export function buildContextProfile(input: ContextProfileInput = {}): ContextPro
     modelId: input.modelId ?? "demo-default",
     toolSchemaVersion: tools.map((tool) => tool.name).join("|") || "no-tools",
     enabledSkills: enabledSkills.map((skill) => ({ ...skill })),
-    tools: clone(tools),
-    history: clone(history),
+    tools: cloneJson(tools),
+    history: cloneJson(history),
     stableSegments,
   };
 }
@@ -87,12 +88,12 @@ function stableJson(value: unknown): string {
  * an unchanged capability set remains byte-identical between runs.
  */
 export function stableContextTools(tools: ProviderToolDefinition[]): ProviderToolDefinition[] {
-  return clone(tools).sort((left, right) => left.name.localeCompare(right.name, "en"));
+  return cloneJson(tools).sort((left, right) => left.name.localeCompare(right.name, "en"));
 }
 
 /** Skills use the same stable-prefix rule as tool schemas. */
 export function stableContextSkills(skills: LoadedSkill[]): LoadedSkill[] {
-  return clone(skills).sort((left, right) => {
+  return cloneJson(skills).sort((left, right) => {
     const idOrder = left.id.localeCompare(right.id, "en");
     return idOrder || left.name.localeCompare(right.name, "zh-CN");
   });
@@ -106,10 +107,6 @@ function canonicalize(value: unknown): unknown {
       .sort(([left], [right]) => left.localeCompare(right, "en"))
       .map(([key, entry]) => [key, canonicalize(entry)]),
   );
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
 }
 
 export function buildCachePlan(text: string, profile = buildContextProfile()): CachePlan {

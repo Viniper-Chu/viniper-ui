@@ -67,6 +67,40 @@ export function sessionMenuContent(session) {
     '<div class="menu-separator"></div>' +
     option({ label: "删除会话", detail: active ? "请先停止正在运行的任务" : "", image: "trash", action: "delete-session", value: id, danger: true, disabled: !id || active });
 }
+function contextDetails(u) {
+  const lastTurnUsage = (state.session?.messages || []).findLast(m => m?.role === "assistant" && m?.turn_usage)?.turn_usage;
+  const cacheRead = Number(lastTurnUsage?.cache_read_tokens || 0);
+  const hitPct = lastTurnUsage?.cache_hit_ratio != null
+    ? Math.round(Number(lastTurnUsage.cache_hit_ratio) * 100)
+    : 0;
+  const promptMs = Number(lastTurnUsage?.prompt_ms || 0);
+  const perfLines = [];
+  if (state.session?.discussion && u.model && u.source === "real") perfLines.push(`计数模型：${u.model}`);
+  if (u.storage_pending) perfLines.push("本次读数尚未保存");
+  if (cacheRead > 0) perfLines.push(`最近缓存命中：${cacheRead.toLocaleString("zh-CN")} tokens（${hitPct}%）`);
+  if (promptMs > 0) perfLines.push(`最近预填充耗时：${(promptMs / 1000).toFixed(1)} 秒`);
+  const perfHtml = perfLines.length ? `<br>${escape(perfLines.join(" · "))}` : "";
+  return `<div class="context-details"><strong>上下文窗口</strong><p>${u.used_tokens ?? "—"} / ${u.context_limit ?? "—"} tokens</p><small>${escape(u.source === "estimated" ? "按已有用量估算" : u.source === "real" ? "按实际模型输入计数" : "等待模型用量回执")}${perfHtml}</small></div>`;
+}
+
+export function syncContextControl() {
+  const usage = composerContextUsage();
+  const button = document.querySelector("#context-button");
+  const known = Number.isFinite(usage.used_tokens) && usage.context_limit > 0;
+  const ratio = known ? Math.min(1, Math.max(0, usage.used_tokens / usage.context_limit)) : 0;
+  document.querySelector("#context-progress").style.strokeDashoffset = 53.407 * (1 - ratio);
+  button.dataset.hint = known
+    ? `上下文${usage.source === "estimated" ? "约" : " "}${Math.round(ratio * 100)}% · ${usage.used_tokens} / ${usage.context_limit}`
+    : "查看上下文用量和容量";
+  if (opener === button && !box().hidden) {
+    const html = contextDetails(usage);
+    if (box().innerHTML !== html) {
+      box().innerHTML = html;
+      positionMenu();
+    }
+  }
+}
+
 export function menuContent(kind) {
   const active = Boolean(
     state.runs.get(state.session?.session_id)?.active ||
@@ -122,22 +156,7 @@ export function menuContent(kind) {
       effortControl(model, state.reasoning) + '<div class="menu-separator"></div>' + option({ label: "模型连接设置", image: "settings", action: "connection-settings" })
     );
   }
-  if (kind === "context") {
-    const u = composerContextUsage();
-    const lastTurnUsage = [...(state.session?.messages || [])]
-      .reverse()
-      .find(m => m?.role === "assistant" && m?.turn_usage)?.turn_usage;
-    const cacheRead = Number(lastTurnUsage?.cache_read_tokens || 0);
-    const hitPct = lastTurnUsage?.cache_hit_ratio != null
-      ? Math.round(Number(lastTurnUsage.cache_hit_ratio) * 100)
-      : 0;
-    const promptMs = Number(lastTurnUsage?.prompt_ms || 0);
-    const perfLines = [];
-    if (cacheRead > 0) perfLines.push(`最近缓存命中：${cacheRead.toLocaleString("zh-CN")} tokens（${hitPct}%）`);
-    if (promptMs > 0) perfLines.push(`最近预填充耗时：${(promptMs / 1000).toFixed(1)} 秒`);
-    const perfHtml = perfLines.length ? `<br>${escape(perfLines.join(" · "))}` : "";
-    return `<div class="context-details"><strong>上下文窗口</strong><p>${u.used_tokens ?? "—"} / ${u.context_limit ?? "—"} tokens</p><small>${escape(u.source === "real" ? "按实际模型输入计数" : u.usage_label || "等待模型用量回执")}${perfHtml}<br>达到阈值时自动整理，原有会话记录保留。</small></div>`;
-  }
+  if (kind === "context") return contextDetails(composerContextUsage());
   return (
     option({ label: "选择工作目录", image: "folder", action: "project" }) +
     option({ label: "查看任务计划", image: "plan", action: "plan" }) +

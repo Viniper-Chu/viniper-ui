@@ -80,6 +80,8 @@ export interface ProviderProfileConfiguration {
   models: string[];
   selectedModel?: string;
   customAuthMode?: "bearer" | "x-api-key" | "api-key";
+  /** Changing both destination and credential must finish before this field is usable. */
+  pendingCredentialField?: string;
   enabledCapabilitiesByModel?: Record<string, Partial<ProviderEnabledCapabilities>>;
   connectionState: "not-configured" | "ready" | "checking" | "connected" | "failed";
   message: string;

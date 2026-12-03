@@ -1,26 +1,37 @@
+import { DEFAULT_PRODUCT_SETTINGS } from "../../core/cp7-contracts";
+import { SerialOperations } from "../../core/serial-operations";
+import { sameProjectRoot } from "../../core/project-root";
+import { cloneJson } from "../../core/json-snapshot";
 import { MemoryCreateInput, MemoryEntry, MemorySnapshot } from "../../core/memory-contracts";
-import { Phase8Cp3Persistence } from "../../core/ports";
+import { MemoryPersistence } from "../../core/ports";
 import { newId } from "../../core/ids";
 
-const STALE_AFTER_MS = 90 * 24 * 60 * 60 * 1_000;
+const DAY_MS = 86_400_000;
 const SOFT_CAPACITY = 200;
 
 export class MemoryService {
+  private readonly writes = new SerialOperations();
+  private readonly used = new Set<string>();
   private readonly entries = new Map<string, MemoryEntry>();
 
   constructor(
-    private readonly persistence?: Phase8Cp3Persistence,
+    private readonly persistence?: MemoryPersistence,
     private readonly now: () => number = Date.now,
+    private readonly staleDays: () => number = () => DEFAULT_PRODUCT_SETTINGS.memoryStaleDays,
   ) {}
 
   async initialize(): Promise<void> {
-    for (const entry of (await this.persistence?.loadMemoryEntries()) ?? []) this.entries.set(entry.id, clone(entry));
+    for (const stored of await this.persistence?.loadMemoryEntries() ?? []) {
+      const entry = cloneJson(stored);
+      if (entry.status === "deleted") entry.text = "";
+      this.entries.set(entry.id, entry);
+    }
   }
 
   snapshot(): MemorySnapshot {
-    this.markAgedEntries();
+    const cutoff = this.ageCutoff(this.now());
     return {
-      entries: [...this.entries.values()].map(clone),
+      entries: [...this.entries.values()].map(entry => this.view(entry, cutoff)),
       capacityWarning: [...this.entries.values()].filter((entry) => entry.status !== "deleted").length >= SOFT_CAPACITY,
       capacity: SOFT_CAPACITY,
     };
@@ -43,50 +54,41 @@ export class MemoryService {
       status: "active",
       stale: false,
     };
-    this.entries.set(entry.id, entry);
-    await this.persist();
-    return clone(entry);
+    return this.writes.run(async () => {
+      await this.persistence?.upsertMemoryEntries([entry]);
+      this.entries.set(entry.id, entry);
+      return cloneJson(entry);
+    });
   }
 
   async update(id: string, text: string): Promise<boolean> {
-    const entry = this.entries.get(id);
     const next = text.trim();
-    if (!entry || entry.status === "deleted" || !next) return false;
-    entry.text = next;
-    entry.updatedAt = this.now();
-    entry.stale = false;
-    delete entry.staleReason;
-    await this.persist();
-    return true;
+    if (!next) return false;
+    return this.edit(id, { text: next, stale: false, staleReason: undefined });
   }
 
-  async setEnabled(id: string, enabled: boolean): Promise<boolean> {
-    const entry = this.entries.get(id);
-    if (!entry || entry.status === "deleted") return false;
-    entry.status = enabled ? "active" : "disabled";
-    entry.updatedAt = this.now();
-    await this.persist();
-    return true;
+  setEnabled(id: string, enabled: boolean): Promise<boolean> {
+    return this.edit(id, { status: enabled ? "active" : "disabled" });
   }
 
-  async markConflict(id: string, conflict = true): Promise<boolean> {
-    const entry = this.entries.get(id);
-    if (!entry || entry.status === "deleted") return false;
-    entry.stale = conflict;
-    if (conflict) entry.staleReason = "conflict";
-    else delete entry.staleReason;
-    entry.updatedAt = this.now();
-    await this.persist();
-    return true;
+  markConflict(id: string, conflict = true): Promise<boolean> {
+    return this.edit(id, { stale: conflict, staleReason: conflict ? "conflict" : undefined });
   }
 
-  async delete(id: string): Promise<boolean> {
-    const entry = this.entries.get(id);
-    if (!entry || entry.status === "deleted") return false;
-    entry.status = "deleted";
-    entry.updatedAt = this.now();
-    await this.persist();
-    return true;
+  delete(id: string): Promise<boolean> {
+    return this.edit(id, { status: "deleted", text: "" });
+  }
+
+  private edit(id: string, change: Partial<Pick<MemoryEntry, "text" | "status" | "stale" | "staleReason">>): Promise<boolean> {
+    return this.writes.run(async () => {
+      const current = this.entries.get(id);
+      if (!current || current.status === "deleted") return false;
+      const patch = { ...change, updatedAt: this.now() };
+      await this.persistence?.upsertMemoryEntries([{ ...current, ...patch }]);
+      // A retrieval during persistence may have advanced the independent usage counters.
+      Object.assign(current, patch);
+      return true;
+    });
   }
 
   selectForInjection(input: {
@@ -104,26 +106,30 @@ export class MemoryService {
     excludeAutomaticSessionCapture?: boolean;
   }): MemoryEntry[] {
     if (input.enabled === false) return [];
-    this.markAgedEntries();
     const usedAt = this.now();
+    const cutoff = this.ageCutoff(usedAt);
     const selected: MemoryEntry[] = [];
     const queryTerms = relevanceTerms(input.queryText ?? "");
     const maxEntries = Math.min(20, Math.max(1, Math.floor(input.maxEntries ?? 8)));
     const maxChars = Math.min(12_000, Math.max(256, Math.floor(input.maxChars ?? 4_000)));
     let selectedChars = 0;
     for (const entry of this.entries.values()) {
-      if (entry.status !== "active" || entry.stale) continue;
+      if (entry.status !== "active" || this.isStale(entry, cutoff)) continue;
       if (input.excludeAutomaticSessionCapture && entry.source === "session-auto") continue;
       if (entry.scope === "session-auto" && entry.sessionId !== input.sessionId) continue;
-      if (entry.scope === "project" && !samePath(entry.projectRoot, input.projectRoot)) continue;
+      if (entry.scope === "project" && !sameProjectRoot(entry.projectRoot, input.projectRoot)) continue;
       if (queryTerms.length > 0 && !isRelevant(entry.text, queryTerms)) continue;
       if (selected.length >= maxEntries || selectedChars + entry.text.length > maxChars) continue;
       entry.lastUsedAt = usedAt;
       entry.useCount += 1;
-      selected.push(clone(entry));
+      if (this.persistence) this.used.add(entry.id);
+      selected.push(this.view(entry, cutoff));
       selectedChars += entry.text.length;
     }
-    if (selected.length > 0) void this.persist();
+    if (this.used.size) {
+      // A failed count write remains pending for the next retrieval or the shutdown barrier.
+      void this.flush().catch(() => {});
+    }
     return selected;
   }
 
@@ -137,21 +143,34 @@ export class MemoryService {
     });
   }
 
-  private markAgedEntries(): void {
-    const cutoff = this.now() - STALE_AFTER_MS;
-    let changed = false;
-    for (const entry of this.entries.values()) {
-      if (entry.status === "active" && entry.createdAt < cutoff && !entry.stale) {
-        entry.stale = true;
-        entry.staleReason = "age";
-        changed = true;
-      }
-    }
-    if (changed) void this.persist();
+  private ageCutoff(now: number): number {
+    const days = this.staleDays();
+    return days > 0 ? now - days * DAY_MS : Number.NEGATIVE_INFINITY;
   }
 
-  private async persist(): Promise<void> {
-    await this.persistence?.saveMemoryEntries([...this.entries.values()].map(clone));
+  private isStale(entry: MemoryEntry, cutoff: number): boolean {
+    if (entry.stale && entry.staleReason !== "age") return true;
+    const lastActivity = Math.max(entry.createdAt, entry.updatedAt, entry.lastUsedAt ?? 0);
+    return entry.scope !== "session-auto" && entry.status === "active" && lastActivity <= cutoff;
+  }
+
+  private view(entry: MemoryEntry, cutoff: number): MemoryEntry {
+    const result = cloneJson(entry);
+    result.stale = this.isStale(entry, cutoff);
+    if (!result.stale) delete result.staleReason;
+    else if (!entry.stale || entry.staleReason === "age") result.staleReason = "age";
+    return result;
+  }
+
+  flush(): Promise<void> {
+    return this.writes.run(async () => {
+      if (!this.used.size) return;
+      const batch = [...this.used].map(id => cloneJson(this.entries.get(id)!));
+      await this.persistence?.upsertMemoryEntries(batch);
+      for (const entry of batch) {
+        if (this.entries.get(entry.id)?.useCount === entry.useCount) this.used.delete(entry.id);
+      }
+    });
   }
 }
 
@@ -168,13 +187,4 @@ function relevanceTerms(text: string): string[] {
 function isRelevant(memoryText: string, queryTerms: string[]): boolean {
   const normalized = memoryText.toLocaleLowerCase().normalize("NFKC");
   return queryTerms.some((term) => normalized.includes(term));
-}
-
-function samePath(left: string | undefined, right: string | undefined): boolean {
-  if (!left || !right) return false;
-  return left.replace(/[\\/]+$/u, "").toLocaleLowerCase() === right.replace(/[\\/]+$/u, "").toLocaleLowerCase();
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
 }

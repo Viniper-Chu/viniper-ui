@@ -8,7 +8,15 @@ export type ArtifactKind =
   | "memory"
   | "session-output";
 
-export type ArtifactRetention = "7d" | "30d" | "90d" | "never";
+const retentionDays = { "7d": 7, "30d": 30, "90d": 90, never: null } as const;
+export type ArtifactRetention = keyof typeof retentionDays;
+
+export function artifactExpiresAt(record: Pick<ManagedArtifactRecord, "createdAt" | "retention">): number | null {
+  const days = retentionDays[record.retention];
+  return typeof days === "number" && Number.isFinite(record.createdAt)
+    ? record.createdAt + days * 86_400_000
+    : null;
+}
 export type ArtifactState = "complete" | "incomplete" | "failed";
 
 export interface ManagedArtifactRecord {
@@ -62,4 +70,12 @@ export type ArtifactReadResult =
 
 export interface ArtifactSnapshot {
   records: ManagedArtifactRecord[];
+}
+
+/** A read resolves the full registered byte range or fails if the file changed. */
+export interface ArtifactFiles {
+  writeText(relativePath: string, text: string): Promise<void>;
+  inspectFile(absolutePath: string): Promise<Pick<ManagedArtifactRecord, "relativePath" | "sizeBytes">>;
+  readRange(relativePath: string, offset: number, length: number): Promise<Uint8Array>;
+  remove(relativePath: string): Promise<void>;
 }

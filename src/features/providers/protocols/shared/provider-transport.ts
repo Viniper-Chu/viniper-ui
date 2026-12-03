@@ -9,6 +9,7 @@ export type ProviderErrorKind =
   | "network"
   | "network-blocked"
   | "server"
+  | "stream-error"
   | "cancelled";
 
 export class ProviderTransportError extends Error {
@@ -113,6 +114,7 @@ function providerErrorMessage(kind: ProviderErrorKind, status?: number): string 
     case "network": return "无法连接 Provider。";
     case "network-blocked": return "本阶段仅允许 localhost fake Provider；未发起外网请求。";
     case "server": return `Provider 服务暂时不可用${suffix}。`;
+    case "stream-error": return "Provider 返回了未完成的响应。";
     case "cancelled": return "Provider 请求已取消。";
   }
 }

@@ -122,17 +122,27 @@ export function legacyDocumentHints(text: string): string[] {
   return documentHints(boundary < 0 ? text : text.slice(boundary + marker.length));
 }
 
-export function relevantFileTools(text: string, tools: ProviderToolDefinition[], vision = false, previous: string[] = []): ProviderToolDefinition[] {
+export function relevantFileTools(
+  text: string,
+  tools: ProviderToolDefinition[],
+  vision = false,
+  previous: string[] = [],
+  retainedToolNames: readonly string[] = [],
+): ProviderToolDefinition[] {
   const hints = new Set([...documentHints(text), ...previous]);
+  const retained = new Set(retainedToolNames);
   const originalTopic = isOriginalMathTopic(text);
-  return tools.filter((tool) => (tool.name !== "file.svg.inspect_motion" || hints.has("animated-svg") || text.includes("file.svg.inspect_motion"))
-    && (tool.name !== "math.quadratic.check" || hints.has("quadratic") || originalTopic)
-    && (tool.name !== "math.rational.evaluate" || hints.has("quadratic") || hints.has("rational") || originalTopic)
-    && (!tool.name.startsWith("file.docx.") || hints.has("docx"))
-    && (!tool.name.startsWith("file.sqlite.") || hints.has("sqlite"))
-    && (!tool.name.startsWith("file.pdf.") || hints.has("pdf"))
-    && (tool.name !== "file.math.handout" || hints.has("handout"))
-    && (tool.name !== "file.image.analyze" || (vision && hints.has("image"))));
+  return tools.filter((tool) => {
+    if (retained.has(tool.name) && (tool.name !== "file.image.analyze" || vision)) return true;
+    return (tool.name !== "file.svg.inspect_motion" || hints.has("animated-svg") || text.includes("file.svg.inspect_motion"))
+      && (tool.name !== "math.quadratic.check" || hints.has("quadratic") || originalTopic)
+      && (tool.name !== "math.rational.evaluate" || hints.has("quadratic") || hints.has("rational") || originalTopic)
+      && (!tool.name.startsWith("file.docx.") || hints.has("docx"))
+      && (!tool.name.startsWith("file.sqlite.") || hints.has("sqlite"))
+      && (!tool.name.startsWith("file.pdf.") || hints.has("pdf"))
+      && (tool.name !== "file.math.handout" || hints.has("handout"))
+      && (tool.name !== "file.image.analyze" || (vision && hints.has("image")));
+  });
 }
 
 /**

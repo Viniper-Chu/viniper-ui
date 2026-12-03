@@ -1,3 +1,4 @@
+import { NodeProjectFilesystem } from "../../src/platform/filesystem/node-project-filesystem";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -5,7 +6,6 @@ import { test } from "node:test";
 import { ProviderRegistry } from "../../src/features/providers/provider-registry";
 import { ModelProvider } from "../../src/features/providers/model-provider";
 import { ProviderEvent, ProviderRequest } from "../../src/core/provider-contracts";
-import { ProjectIndexRecord } from "../../src/core/project-index-contracts";
 import { querySessions } from "../../src/features/sessions/session-query";
 import { MemoryService } from "../../src/features/memory/memory-service";
 import { SmartRoutingService } from "../../src/features/providers/model-routing-service";
@@ -103,7 +103,7 @@ test("project index is explicit-only, excludes secret/noise paths, supports symb
     await writeFile(join(root, "src", "main.ts"), "export function 冷青任务() { return '事实'; }\n", "utf8");
     await writeFile(join(root, ".env"), "DEEPSEEK_API_KEY=never-index", "utf8");
     await writeFile(join(root, "node_modules", "ignored.ts"), "never-index", "utf8");
-    const service = new ProjectIndexService();
+    const service = new ProjectIndexService(new NodeProjectFilesystem());
     const refused = await service.build(root, false);
     assert.equal(refused.status, "disabled");
     const ready = await service.build(root, true);
@@ -126,16 +126,16 @@ test("project index pauses under resource pressure and resumes from its persiste
   const root = await mkdtemp(join(process.cwd(), "codex", "运行残留", "cp3-index-pause-"));
   try {
     await Promise.all(Array.from({ length: 120 }, (_, index) => writeFile(join(root, `file-${index}.ts`), `export const item${index} = ${index};\n`, "utf8")));
-    const service = new ProjectIndexService();
+    const files = new NodeProjectFilesystem();
+    const service = new ProjectIndexService(files);
     // A small index can finish between the 10 ms polling ticks. Hold its
     // first file read so pause is tested during work regardless of disk speed.
-    const reader = service as unknown as { readRecord(root: string, path: string): Promise<ProjectIndexRecord | undefined> };
-    const readRecord = reader.readRecord.bind(service);
+    const readRecord = files.readIndexFile.bind(files);
     let signalReading!: () => void;
     let releaseRead!: () => void;
     const reading = new Promise<void>((resolve) => { signalReading = resolve; });
     const released = new Promise<void>((resolve) => { releaseRead = resolve; });
-    context.mock.method(reader, "readRecord", async (projectRoot: string, path: string) => {
+    context.mock.method(files, "readIndexFile", async (projectRoot: string, path: string) => {
       signalReading();
       await released;
       return readRecord(projectRoot, path);
@@ -420,3 +420,63 @@ class ImmediateCaptureProvider implements ModelProvider {
     };
   }
 }
+
+test("routing preferences publish only committed fields and preserve a decision made during a write", async () => {
+  const registry = new ProviderRegistry(0);
+  let fail!: (error: Error) => void;
+  let started!: () => void;
+  const entered = new Promise<void>(resolve => { started = resolve; });
+  const disk: import("../../src/core/routing-contracts").RoutingSnapshot[] = [];
+  let writes = 0;
+  const service = new SmartRoutingService(registry, () => 1, {
+    loadRoutingSnapshot: async () => null,
+    saveRoutingSnapshot: async snapshot => {
+      if (++writes === 1) await new Promise<void>((_, reject) => { fail = reject; started(); });
+      disk.push(snapshot);
+    },
+  });
+  const first = service.setEnabled(true);
+  await entered;
+  const setting = service.setStrategy("quality");
+  const decision = service.decide({ origin: { kind: "user" }, providerId: "demo", modelId: "demo-default" });
+  const during = service.snapshot();
+  const rejection = assert.rejects(first, /fixture/);
+  fail(new Error("fixture rejected save"));
+  await rejection;
+  await setting;
+  assert.equal(during.enabled, false);
+  assert.equal(during.strategy, "balanced");
+  assert.equal(disk.length, 1);
+  assert.deepEqual(disk[0], { enabled: false, strategy: "quality", lastDecision: decision });
+  assert.deepEqual(service.snapshot(), disk[0]);
+});
+
+test("routing ties keep the current real model regardless of spelling length or discovery order", async () => {
+  const models = ["m", "the-model-actually-selected"];
+  for (const order of [models, [...models].reverse()]) {
+    const registry = new ProviderRegistry(0, []);
+    const template = registry.get("demo");
+    const add = (id: string, ids: string[]) => registry.register({
+      descriptor: { ...template.descriptor, id, name: id, capabilities: [], models: ids.map(model => ({ id: model, label: model })) },
+      stream: template.stream.bind(template),
+    });
+    add("other", ["a"]);
+    add("active", order);
+    const service = new SmartRoutingService(registry);
+    const input = { origin: { kind: "delegation" as const, envelopeId: "local" }, providerId: "active", modelId: models[1] };
+    for (const strategy of ["lightweight", "balanced", "quality"] as const) {
+      const chosen = service.decide(input, { mode: "smart", strategy });
+      assert.deepEqual([chosen.providerId, chosen.modelId], ["active", models[1]], strategy);
+    }
+    const noLongerListed = service.decide({ ...input, modelId: "gone" }, { mode: "smart", strategy: "quality" });
+    assert.deepEqual([noLongerListed.providerId, noLongerListed.modelId], ["active", "m"]);
+  }
+});
+
+test("project memories retain the host's actual path spelling", { skip: process.platform === "win32" }, async () => {
+  const memory = new MemoryService();
+  for (const root of ["/projects/Notes", "/projects/notes", "/projects/Notes\\", "/projects/Notes "]) {
+    await memory.create({ scope: "project", source: "user-explicit", projectRoot: root, text: "资料[" + root + "]" });
+    assert.deepEqual(memory.selectForInjection({ projectRoot: root + "/" }).map(m => m.projectRoot), [root]);
+  }
+});

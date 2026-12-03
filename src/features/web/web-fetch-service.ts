@@ -1,3 +1,4 @@
+import { errorMessage } from "../../core/runtime-error-contracts";
 import { ToolRequest } from "../../core/contracts";
 import { ToolExecutionContext, ToolExecutor, ToolResult } from "../tools/tool-registry";
 
@@ -77,7 +78,7 @@ export class WebFetchService {
           return failure(
             requestedUrl,
             "WEB_FETCH_FAILED",
-            controller.signal.aborted ? "网页读取超时。" : `网页读取失败：${error instanceof Error ? error.message : String(error)}`,
+            controller.signal.aborted ? "网页读取超时。" : `网页读取失败：${errorMessage(error)}`,
           );
         }
         const location = isRedirect(response.status) ? response.headers.get("location") : null;

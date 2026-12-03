@@ -1,9 +1,14 @@
-import { IntentOrigin } from "../../core/contracts";
+import { SerialOperations } from "../../core/serial-operations";
+import { cloneJson } from "../../core/json-snapshot";
+import { AgentRoutingRequest } from "../../core/contracts";
+import { ProviderDescriptor } from "../../core/provider-contracts";
+import { PreparedProviderRoute } from "./model-provider";
 import { RoutingDecision, RoutingInput, RoutingSnapshot, SmartRoutingStrategy } from "../../core/routing-contracts";
-import { Phase8Cp3Persistence } from "../../core/ports";
+import { RoutingPersistence } from "../../core/ports";
 import { ProviderRegistry } from "./provider-registry";
 
 export class SmartRoutingService {
+  private readonly writes = new SerialOperations();
   private enabled = false;
   private strategy: SmartRoutingStrategy = "balanced";
   private lastDecision?: RoutingDecision;
@@ -11,7 +16,7 @@ export class SmartRoutingService {
   constructor(
     private readonly registry: ProviderRegistry,
     private readonly now: () => number = Date.now,
-    private readonly persistence?: Phase8Cp3Persistence,
+    private readonly persistence?: RoutingPersistence,
   ) {}
 
   async initialize(): Promise<void> {
@@ -24,22 +29,28 @@ export class SmartRoutingService {
   }
 
   snapshot(): RoutingSnapshot {
-    return clone({ enabled: this.enabled, strategy: this.strategy, ...(this.lastDecision ? { lastDecision: this.lastDecision } : {}) });
+    return cloneJson({ enabled: this.enabled, strategy: this.strategy, ...(this.lastDecision ? { lastDecision: this.lastDecision } : {}) });
   }
 
-  async setEnabled(enabled: boolean): Promise<void> {
-    this.enabled = enabled;
-    await this.persist();
+  setEnabled(enabled: boolean): Promise<void> {
+    return this.updatePreferences({ enabled });
   }
 
-  async setStrategy(strategy: SmartRoutingStrategy): Promise<void> {
-    this.strategy = strategy;
-    await this.persist();
+  setStrategy(strategy: SmartRoutingStrategy): Promise<void> {
+    return this.updatePreferences({ strategy });
+  }
+
+  submittedRoute({ provider, modelId }: PreparedProviderRoute): RoutingDecision {
+    return this.remember({
+      ...this.candidate(provider.descriptor.id, modelId, provider.descriptor),
+      mode: "fixed", enabled: false, eligible: false, fallback: false,
+      reason: "沿用本次提交时选择的模型服务。", frozenAt: this.now(),
+    });
   }
 
   decide(
     input: RoutingInput,
-    request?: { mode: "fixed"; providerId: string; modelId: string } | { mode: "smart"; strategy: SmartRoutingStrategy },
+    request?: AgentRoutingRequest,
   ): RoutingDecision {
     const fixed = this.candidate(input.providerId, input.modelId);
     if (request?.mode === "fixed") {
@@ -75,8 +86,11 @@ export class SmartRoutingService {
   private smartDecision(input: RoutingInput, strategy: SmartRoutingStrategy): RoutingDecision {
     const fixed = this.candidate(input.providerId, input.modelId);
     const candidates = this.registry.list()
-      .filter((provider) => provider.available && provider.models.length > 0)
-      .flatMap((provider) => provider.models.map((model) => this.candidate(provider.id, model.id)));
+      .filter(provider => provider.available && (provider.id !== "demo" || input.providerId === "demo"))
+      .flatMap(provider => provider.models.flatMap(model => {
+        const client = this.registry.find(provider.id, model.id);
+        return client ? [this.candidate(provider.id, model.id, client.descriptor)] : [];
+      }));
     const selected = [...candidates].sort((left, right) => this.compare(left, right, input, strategy))[0] ?? fixed;
     return this.remember({
       ...selected,
@@ -89,8 +103,8 @@ export class SmartRoutingService {
     });
   }
 
-  private candidate(providerId: string, modelId: string) {
-    const provider = this.registry.list().find((item) => item.id === providerId);
+  private candidate(providerId: string, modelId: string, provider: ProviderDescriptor | undefined = this.registry.find(providerId, modelId)?.descriptor
+    ?? this.registry.list().find(item => item.id === providerId)) {
     const capabilities = provider?.capabilities ?? [];
     return {
       providerId,
@@ -102,33 +116,39 @@ export class SmartRoutingService {
   }
 
   private compare(left: ReturnType<SmartRoutingService["candidate"]>, right: ReturnType<SmartRoutingService["candidate"]>, input: RoutingInput, strategy: SmartRoutingStrategy): number {
-    const leftScore = this.score(left, input, strategy);
-    const rightScore = this.score(right, input, strategy);
-    return rightScore - leftScore || (left.providerId === input.providerId ? -1 : 0) || left.modelId.localeCompare(right.modelId);
+    const score = this.score(right, strategy) - this.score(left, strategy);
+    if (score) return score;
+    const affinity = (candidate: typeof left) => candidate.providerId === input.providerId
+      ? (candidate.modelId === input.modelId ? 2 : 1) : 0;
+    return affinity(right) - affinity(left)
+      || left.modelId.localeCompare(right.modelId, "en")
+      || left.providerId.localeCompare(right.providerId, "en");
   }
 
-  private score(candidate: ReturnType<SmartRoutingService["candidate"]>, input: RoutingInput, strategy: SmartRoutingStrategy): number {
+  private score(candidate: ReturnType<SmartRoutingService["candidate"]>, strategy: SmartRoutingStrategy): number {
+    // The current catalog has no comparable model latency or memory measurements.
+    if (strategy === "lightweight") return 0;
     const quality = candidate.capabilities.includes("reasoning") ? 4 : candidate.capabilities.includes("agent") ? 2 : 0;
-    const lightweight = Math.max(0, 4 - candidate.modelId.length / 20);
     if (strategy === "quality") return quality * 10 + (candidate.cacheImpact === "reusable" ? 1 : 0);
-    if (strategy === "lightweight") return lightweight * 10 + (candidate.providerId === input.providerId ? 1 : 0);
-    return quality * 5 + lightweight + (candidate.cacheImpact === "reusable" ? 2 : 0);
+    return quality * 5 + (candidate.cacheImpact === "reusable" ? 2 : 0);
   }
 
   private reason(candidate: ReturnType<SmartRoutingService["candidate"]>, strategy: SmartRoutingStrategy): string {
-    return `任务按${strategy === "quality" ? "质量优先" : strategy === "lightweight" ? "轻量优先" : "均衡"}选择；能力 ${candidate.capabilities.join("、") || "未声明"}；缓存影响 ${candidate.cacheImpact}。`;
+    if (strategy === "lightweight") return "缺少可比较的模型资源用量数据。同等条件下优先沿用会话模型及服务。";
+    return `任务按${strategy === "quality" ? "质量优先" : "均衡"}选择；能力 ${candidate.capabilities.join("、") || "未声明"}；缓存影响 ${candidate.cacheImpact}。`;
   }
 
   private remember(decision: RoutingDecision): RoutingDecision {
-    this.lastDecision = clone(decision);
-    return clone(decision);
+    this.lastDecision = cloneJson(decision);
+    return cloneJson(decision);
   }
 
-  private async persist(): Promise<void> {
-    await this.persistence?.saveRoutingSnapshot(this.snapshot());
+  private updatePreferences(change: Partial<Pick<RoutingSnapshot, "enabled" | "strategy">>): Promise<void> {
+    return this.writes.run(async () => {
+      const next = { ...this.snapshot(), ...change };
+      await this.persistence?.saveRoutingSnapshot(next);
+      this.enabled = next.enabled;
+      this.strategy = next.strategy;
+    });
   }
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
 }

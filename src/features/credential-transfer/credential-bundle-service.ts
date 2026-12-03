@@ -1,7 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
-import { randomUUID } from "node:crypto";
+import type { TransferFiles } from "../../core/cp7-contracts";
 
 export interface PortableCredentialEntry { id: string; label: string; configured: boolean }
 
@@ -11,7 +9,10 @@ export interface PortableCredentialVault {
   write(id: string, value: string): Promise<void>;
 }
 
-export interface CredentialBundleServiceOptions { vault: PortableCredentialVault }
+export interface CredentialBundleServiceOptions {
+  vault: PortableCredentialVault;
+  files: Pick<TransferFiles, "readText" | "publishText">;
+}
 
 interface SecretBundle {
   format: "viniper-harness-secret-bundle";
@@ -49,11 +50,11 @@ export class CredentialBundleService {
       ciphertext: ciphertext.toString("base64"),
       entryIds: entries.map((entry) => entry.id),
     };
-    await atomicWrite(input.targetPath, JSON.stringify(bundle, null, 2));
+    await this.options.files.publishText(input.targetPath, JSON.stringify(bundle, null, 2));
   }
 
   async importBundle(input: { sourcePath: string; password: string; confirm: boolean; overwrite?: boolean }): Promise<{ status: "preview" | "imported"; imported: string[]; conflicts: string[] }> {
-    const bundle = JSON.parse(await readFile(input.sourcePath, "utf8")) as SecretBundle;
+    const bundle = JSON.parse(await this.options.files.readText(input.sourcePath)) as SecretBundle;
     const entries = decryptBundle(bundle, input.password);
     const conflicts: string[] = [];
     const imported: string[] = [];
@@ -84,11 +85,4 @@ function decryptBundle(bundle: SecretBundle, password: string): Array<{ id: stri
   const value = JSON.parse(raw) as { entries?: Array<{ id: string; value: string }> };
   if (!Array.isArray(value.entries) || value.entries.some((entry) => typeof entry.id !== "string" || typeof entry.value !== "string")) throw new Error("SECRET_BUNDLE_PAYLOAD_INVALID");
   return value.entries;
-}
-
-async function atomicWrite(path: string, content: string): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  const temp = `${path}.${randomUUID()}.tmp`;
-  await writeFile(temp, content, { encoding: "utf8", flag: "wx" });
-  await rename(temp, path).catch(async (error) => { await rm(temp, { force: true }); throw error; });
 }

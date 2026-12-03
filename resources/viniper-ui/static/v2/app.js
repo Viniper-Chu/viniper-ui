@@ -1,8 +1,10 @@
+import { renderQueue, refreshQueue, forgetQueue, changeQueuedItem } from "./queue.js";
+import { openFile } from "./file-actions.js";
 import { editRoom } from "./room.js";
 import { bindEffortControl, selectedEffort, effortLabel } from "./effort.js";
 import { setupFunctionField } from "./function-field.js";
 import { setupTooltips } from "./tooltips.js";
-import { api, query, state, escape, timeLabel, composerContextUsage } from "./api.js";
+import { api, latestSnapshot, query, state, escape, timeLabel } from "./api.js";
 import { ui } from "./ui.js";
 import { setupNavigator } from "./navigator.js";
 import { icon, hydrateIcons } from "./icons.js";
@@ -15,14 +17,13 @@ import {
   setupConversationScroll,
   jumpToMessage,
   bottom,
-  openFile,
   readTerminalOutput,
   toolTitle,
   workingLabel,
   copyAnswer,
   refreshLiveRunStatus,
 } from "./conversation.js";
-import { option, showMenu, closeMenu, menuContent, sessionMenuContent } from "./menus.js";
+import { option, showMenu, closeMenu, menuContent, sessionMenuContent, syncContextControl } from "./menus.js";
 import {
   loadExtensions,
   renderExtensions,
@@ -33,18 +34,19 @@ import {
   editSkill, cancelSkillEdit, saveSkill, skillEditorMode,
 } from "./pages.js";
 import { loadTasks, renderTasks, taskAction, selectTaskFilter, openTaskEditor, backToTasks, showTask, cancelTaskEdit, saveTask } from "./tasks.js";
-import { editModelService, loadSettings, saveSettings, selectSettingsSection, readingSize, setupPreferenceSearch, clearPreferenceSearch, focusPreference, syncSettings, discardSettings } from "./preferences.js";
+import { editModelService, loadSettings, saveSettings, selectSettingsSection, applyTheme, setupPreferenceSearch, clearPreferenceSearch, focusPreference, syncSettings, discardSettings } from "./preferences.js";
+export { applyTheme };
 const $ = (s) => document.querySelector(s);
 let switchVersion = 0;
 let toastTimer;
-let busySending = false;
-let submitting = null;
-let sessionsVersion = 0;
-let busySteering = false;
+const sessionsRead = latestSnapshot();
+const goalRead = latestSnapshot();
+const statusRead = latestSnapshot();
+const contextRead = latestSnapshot();
+let noticeSequence = 0;
 let busyPermissionAnswer = false;
 let lastAnnouncedInteractionKey = "";
 let draftDirectory = "";
-let switchingTargetId = null;
 const UI_SESSION_STORAGE_KEY = "viniper.ui.sessionState.v1";
 
 function announcePolite(text) {
@@ -60,7 +62,7 @@ function persistUiSessionState() {
     if (!store) return;
     const drafts = {};
     for (const [k, v] of state.drafts.entries()) {
-      if (v) drafts[k] = v;
+      if (v.text) drafts[k] = v.text;
     }
     store.setItem(UI_SESSION_STORAGE_KEY, JSON.stringify({
       activeSessionId: state.session?.session_id || "",
@@ -77,7 +79,7 @@ function restoreUiSessionState() {
     const parsed = JSON.parse(raw);
     if (parsed?.drafts && typeof parsed.drafts === "object") {
       for (const [k, v] of Object.entries(parsed.drafts)) {
-        if (typeof v === "string" && v) state.drafts.set(k, v);
+        if (typeof v === "string" && v) state.drafts.set(k, { text: v });
       }
     }
     if (typeof parsed?.draftDirectory === "string" && parsed.draftDirectory) {
@@ -87,29 +89,6 @@ function restoreUiSessionState() {
   } catch {
     return null;
   }
-}
-
-function renderQueueItems(items = []) {
-  const box = $("#queue");
-  if (!box) return;
-  box.hidden = !items.length;
-  setMarkup(box, items
-    .map(
-      (item) =>
-        `<div class="queued-message" data-queue-id="${escape(item.id)}"><span>${escape(item.text)}</span><button class="icon-button" data-cancel-queue="${escape(item.id)}" aria-label="移除待发送消息">${icon("close")}</button></div>`,
-    )
-    .join(""));
-}
-
-async function refreshQueue(sid = state.session?.session_id) {
-  if (!sid) {
-    renderQueueItems([]);
-    return;
-  }
-  const queue = await api(`/api/runs/${encodeURIComponent(sid)}/queue`);
-  const items = queue.items || queue.queue || [];
-  state.queues?.set(sid, items);
-  if (state.session?.session_id === sid) renderQueueItems(items);
 }
 
 function findPendingAssistant(messages) {
@@ -213,7 +192,9 @@ settingsDialog.addEventListener("click", event => {
   pressedBackdrop = false;
 });
 
-export function view(name) {
+let viewRevision = 0;
+export function view(name, waitFor) {
+  viewRevision++;
   if (name === "settings") {
     if (!settingsDialog.open) {
       settingsOpener = document.activeElement;
@@ -242,50 +223,65 @@ export function view(name) {
   closeMenu();
   let loading;
   if (name === "extensions")
-    loading = loadExtensions().catch((e) => toast(e.message, true));
-  if (name === "tasks") loading = loadTasks().catch((e) => toast(e.message, true));
+    loading = loadExtensions(false, waitFor).catch((e) => toast(e.message, true));
+  if (name === "tasks") loading = loadTasks(waitFor).catch((e) => toast(e.message, true));
   if (innerWidth <= 860) $("#app").classList.add("sidebar-collapsed");
   return loading;
 }
-export async function loadStatus() {
-  state.status = await api("/api/status?mode=viniper");
-  state.model = state.model || state.status.model;
-  state.workdir =
-    state.session?.workdir || draftDirectory ||
-    state.status.settings?.workspace?.default_root ||
-    "";
-  state.modelNotice = state.model === state.status.model ? state.status.model_notice : null;
-  $("#version").textContent = state.status.version;
-  if (!state.session) {
-    $("#project-name").textContent =
-      state.workdir?.split("/").filter(Boolean).at(-1) || "选择工作目录";
-  }
-  applyTheme(state.status.settings?.appearance || {});
-  syncComposer();
+function publishModelNotice(model, notice, sequence) {
+  if (!model || model !== state.model || (state.modelNotice?.model === model && state.modelNotice.sequence > sequence)) return;
+  state.modelNotice = { model, notice, sequence };
+}
+
+function composerModelNotice() {
+  if (state.session?.discussion && state.mode === "execute") return null;
+  if (state.modelNotice && state.modelNotice.model === state.model) return state.modelNotice.notice;
+  return state.model && state.model === state.status?.model ? state.status.model_notice : null;
+}
+
+export function loadStatus() {
+  const sequence = ++noticeSequence;
+  return statusRead.apply(api("/api/status?mode=viniper"), status => {
+    state.status = status;
+    state.model = state.model || status.model;
+    state.workdir = state.session?.workdir ?? (draftDirectory || status.settings?.workspace?.default_root || "");
+    publishModelNotice(status.model, status.model_notice, sequence);
+    $("#version").textContent = status.version;
+    applyTheme(status.settings?.appearance || {});
+    syncComposer();
+  });
 }
 async function refreshModelNotice() {
   const selectedModel = state.model;
+  const sequence = ++noticeSequence;
   const data = await api(`/api/model-notice?${query({ model: selectedModel })}`);
   if (selectedModel !== state.model) return;
-  state.modelNotice = data.notice;
+  publishModelNotice(selectedModel, data.notice, sequence);
   syncComposer();
 }
-export async function loadSessions() {
-  const revision = ++sessionsVersion;
-  const data = await api("/api/sessions");
-  if (revision !== sessionsVersion) return;
-  state.sessions = (data.sessions || []).filter((s) => s.mode === "viniper");
-  if (state.session && !state.sessions.some(s => s.id === state.session.session_id) && !state.runs.get(state.session.session_id)?.active) {
-    const attachments = state.attachments, skills = state.selectedSkills, mode = state.mode;
-    state.drafts.set("new", $("#prompt").value);
-    newChat();
-    state.attachments = attachments;
-    state.selectedSkills = skills;
-    state.mode = mode;
-    syncComposer();
-    toast("会话已移除，未发送的内容已保留在新会话");
-  }
-  renderSessions();
+export function loadSessions() {
+  return sessionsRead.apply(api("/api/sessions"), data => {
+    state.sessions = (data.sessions || []).filter((s) => s.mode === "viniper");
+    if (state.session && !state.sessions.some(s => s.id === state.session.session_id) && !state.runs.get(state.session.session_id)?.active) {
+      const removedId = state.session.session_id;
+      const previous = state.drafts.get("new");
+      const text = $("#prompt").value;
+      if (text || state.attachments.length || state.selectedSkills.length) {
+        state.drafts.set("new", {
+          ...previous,
+          text: [...new Set([text, previous?.text].filter(Boolean))].join("\n\n"),
+          attachments: [...new Set([...state.attachments, ...(previous?.attachments || [])])],
+          selectedSkills: [...new Set([...state.selectedSkills, ...(previous?.selectedSkills || [])])],
+          mode: state.mode,
+        });
+      }
+      newChat();
+      state.drafts.delete(removedId);
+      persistUiSessionState();
+      toast("会话已移除，未发送的内容已保留在新会话");
+    }
+    renderSessions();
+  });
 }
 const phases = {
   submitting: ["提交", "正在提交消息", "orbit"],
@@ -312,6 +308,9 @@ function activePhase(run, snapshot) {
   const phase = (local && run.phase) || (sameRun && snapshot.activity_phase);
   return Object.hasOwn(phases, phase) ? phase : "starting";
 }
+function sessionPhase(id, snapshot) {
+  return activePhase(state.runs.get(id), snapshot) || (state.submissions.has(id || "new") ? "submitting" : "");
+}
 function signal(phase) {
   const glyph = phases[phase][2];
   if (glyph === "orbit") return '<i class="spinner"></i>';
@@ -325,7 +324,7 @@ function renderSessions() {
   const visible = state.sessions;
   visible.forEach((session, index) => {
     const id = session.id, name = session.name || "未命名会话";
-    const phase = activePhase(state.runs.get(id), session.active_run);
+    const phase = sessionPhase(id, session.active_run);
     const selected = state.session?.session_id === id;
     let row = rows.get(id);
     if (!row) {
@@ -367,19 +366,22 @@ function renderSessions() {
   for (const row of rows.values()) row.remove();
 }
 export async function selectSession(id) {
-  const leavingKey = switchingTargetId || state.session?.session_id || "new";
-  rememberDraft(leavingKey);
-  switchingTargetId = id;
   const generation = ++switchVersion;
+  state.openingSession = true;
+  syncComposer();
   let session;
-  try {
-    session = await api(`/api/sessions/${encodeURIComponent(id)}`);
-  } finally {
-    if (generation === switchVersion) switchingTargetId = null;
+  try { session = await api(`/api/sessions/${encodeURIComponent(id)}`); }
+  catch (error) {
+    if (generation !== switchVersion) return;
+    state.openingSession = false;
+    syncComposer();
+    throw error;
   }
   if (generation !== switchVersion) return;
+  state.openingSession = false;
+  rememberDraft();
   state.session = session;
-  const savedComposer = state.composerDrafts?.get(id);
+  const savedComposer = state.drafts.get(id);
   const defaultModel = (state.status?.models || []).some((m) => m.id === session.model)
     ? session.model
     : state.status?.model;
@@ -396,10 +398,8 @@ export async function selectSession(id) {
     savedComposer?.reasoning ?? (activeModel?.reasoning_options?.includes("auto") ? session.local_reasoning_preference : session.reasoning),
   );
   view("chat");
-  $("#project-name").textContent =
-    session.workdir?.split("/").filter(Boolean).slice(-1)[0] || "选择工作目录";
-  $("#prompt").value = state.drafts.get(id) || "";
-  renderQueueItems(state.queues?.get(id) || []);
+  $("#prompt").value = savedComposer?.text || "";
+  renderQueue(id);
   void refreshQueue(id).catch(() => {});
   renderMessages(session.messages.map(message =>
     session.active_run?.active && message.pending
@@ -413,17 +413,16 @@ export async function selectSession(id) {
   if (running?.active) {
     running.node = findPendingAssistant(session.messages).node;
     paintRun(running);
-  } else if (session.active_run?.active)
+  } else if (session.active_run?.active && !state.submissions.has(id))
     resumeRun(session).catch((e) => toast(e.message, true));
   await refreshGoalBanner();
 }
 export function newChat() {
-  const leavingKey = switchingTargetId || state.session?.session_id || "new";
-  rememberDraft(leavingKey);
-  switchingTargetId = null;
+  rememberDraft();
   switchVersion++;
+  state.openingSession = false;
   state.session = null;
-  const savedNew = state.composerDrafts?.get("new");
+  const savedNew = state.drafts.get("new");
   if (savedNew?.model && (state.status?.models || []).some((m) => m.id === savedNew.model)) {
     state.model = savedNew.model;
   }
@@ -433,20 +432,19 @@ export function newChat() {
   state.attachments = savedNew?.attachments ? [...savedNew.attachments] : [];
   state.selectedSkills = savedNew?.selectedSkills ? [...savedNew.selectedSkills] : [];
   $("#task-banner").hidden = true;
-  renderQueueItems([]);
+  renderQueue();
   view("chat");
-  $("#project-name").textContent =
-    state.workdir?.split("/").filter(Boolean).slice(-1)[0] || "选择工作目录";
-  $("#prompt").value = state.drafts.get("new") || "";
+  $("#prompt").value = savedNew?.text || "";
   renderMessages([]);
   renderSessions();
   syncComposer();
   persistUiSessionState();
   $("#prompt").focus();
 }
-function rememberDraft(targetKey = switchingTargetId || state.session?.session_id || "new") {
-  state.drafts.set(targetKey, $("#prompt").value);
-  state.composerDrafts?.set(targetKey, {
+function rememberDraft() {
+  const targetKey = state.session?.session_id || "new";
+  state.drafts.set(targetKey, {
+    text: $("#prompt").value,
     attachments: [...state.attachments],
     selectedSkills: [...state.selectedSkills],
     mode: state.mode,
@@ -474,31 +472,12 @@ export async function ensureSession() {
     state.session = created;
     $("#session-title").textContent = created.name;
   }
-  sessionsVersion++;
+  sessionsRead.invalidate();
   state.sessions = [{...created, id:created.session_id}, ...state.sessions.filter(item => item.id !== created.session_id)];
   renderSessions();
   return created;
 }
 
-const systemColors = matchMedia("(prefers-color-scheme: dark)");
-systemColors.addEventListener("change", () => {
-  const appearance = state.status?.settings?.appearance;
-  if (!appearance?.theme || appearance.theme === "system") applyTheme(appearance || {});
-});
-
-export function applyTheme(appearance) {
-  const preference = appearance.theme || "system";
-  const theme = preference === "system" ? (systemColors.matches ? "dark" : "light") : preference;
-  document.documentElement.dataset.theme = theme;
-  document.documentElement.style.setProperty("--chat-size", readingSize(appearance.font_size));
-  const palette = getComputedStyle(document.documentElement);
-  window.viniperDesktop
-    ?.setTitlebarTheme({
-      color: palette.getPropertyValue("--bg").trim(),
-      symbolColor: palette.getPropertyValue("--ink").trim(),
-    })
-    .catch(() => {});
-}
 function resizePrompt() {
   const prompt = $("#prompt");
   const layout = `${prompt.clientWidth}:${$("#chat-view").classList.contains("is-empty")}:${prompt.value}`;
@@ -509,18 +488,20 @@ function resizePrompt() {
   }
   const stopping = isStopping();
   const empty = !prompt.value.trim();
-  const notice = state.session?.discussion && state.mode === "execute" ? null : state.modelNotice;
+  const notice = composerModelNotice();
   const send = $("#send-button");
   const steer = $("#steer-button");
   send.hidden = send.dataset.icon === "enqueue" && empty;
-  send.disabled = busySending || stopping || Boolean(notice) || empty;
-  steer.disabled = busySteering || stopping || empty;
-  if (stopping) send.dataset.hint = "任务正在停止，请稍候";
+  send.disabled = state.openingSession || state.submissions.has(state.session?.session_id || "new") || stopping || Boolean(notice) || empty;
+  const guiding = state.guidanceRequests.has(state.session?.session_id);
+  steer.disabled = state.openingSession || guiding || stopping || empty;
+  if (state.openingSession) send.dataset.hint = "正在打开会话";
+  else if (stopping) send.dataset.hint = "任务正在停止，请稍候";
   else if (notice) send.dataset.hint = notice.message || "模型暂时不可用";
   else if (empty) send.dataset.hint = "先输入要发送的消息";
   else send.dataset.hint = send.dataset.icon === "enqueue" ? "本轮结束后发送  Enter" : "发送消息  Enter";
   if (stopping) steer.dataset.hint = "任务正在停止，请稍候";
-  else if (busySteering) steer.dataset.hint = "正在提交引导";
+  else if (guiding) steer.dataset.hint = "正在提交引导";
   else steer.dataset.hint = empty ? "先输入要补充或纠正的方向" : "立即引导当前任务  ⌘Enter";
 }
 function isStopping() {
@@ -532,12 +513,12 @@ export function syncComposer() {
     active = Boolean(run?.active || state.session?.active_run?.active);
   const stopping = isStopping();
   const pending = run?.active ? run.interaction : state.session?.pending_interaction;
-  const workspace = state.session?.workdir || state.workdir;
+  const workspace = state.session?.workdir ?? state.workdir;
   const group = state.session?.discussion === true && state.mode === "execute";
   const room = state.session?.discussion === true;
-  const notice = group ? null : state.modelNotice;
+  const notice = composerModelNotice();
   $("#room-header").hidden = !room || state.view !== "chat";
-  $("#room-header").disabled = active || busySending;
+  $("#room-header").disabled = active || state.submissions.has(state.session?.session_id || "new");
   if (room) setMarkup($("#room-header"), icon("discussion") + "群成员 · " + state.session.members.length);
   $("#mention-member").hidden = !group;
   $("#model-button").hidden = group;
@@ -551,7 +532,9 @@ export function syncComposer() {
   $("#prompt").placeholder = active ? "补充任务要求…" : group ? "向讨论组提问，或点名一位成员…" : "输入题目，或添加题图、讲义…";
   $("#prompt").title = active ? "Enter 排队 · ⌘Enter 引导" : "Enter 发送 · Shift Enter 换行";
   $("#project-button").hidden = state.view !== "chat" || !state.session;
-  $("#welcome-project").textContent = workspace?.split(/[\\/]/).filter(Boolean).at(-1) || "选择工作目录";
+  const label = workspace?.split(/[\\/]/).filter(Boolean).at(-1) || "选择工作目录";
+  $("#project-name").textContent = label;
+  $("#welcome-project").textContent = label;
   const projectHint = "选择工作目录" + (workspace ? " · " + workspace : "");
   $("#project-button").dataset.hint = projectHint;
   $("#welcome-project").parentElement.dataset.hint = projectHint;
@@ -562,17 +545,12 @@ export function syncComposer() {
     model?.label || model?.name || state.model || "选择模型";
   state.reasoning = selectedEffort(model, state.reasoning);
   $("#reasoning-label").textContent = effortLabel(state.reasoning);
-  const u = composerContextUsage();
-  const ratio = Math.max(0, Math.min(1, Number(u.ratio) || 0));
-  $("#context-progress").style.strokeDashoffset = 53.407 * (1 - ratio);
-  $("#context-button").dataset.hint = u.used_tokens != null && u.context_limit
-    ? `上下文 ${Math.round(ratio * 100)}% · ${u.used_tokens} / ${u.context_limit}`
-    : "查看上下文用量和容量";
+  syncContextControl();
   $("#model-button").disabled = active;
   $("#model-button").dataset.hint = active ? "当前任务结束后可切换模型与智能程度" : "选择模型与智能程度";
 
   $("#stop-button").hidden = !active;
-  $("#stop-button").disabled = stopping;
+  $("#stop-button").disabled = state.openingSession || stopping;
   $("#stop-button").dataset.hint = stopping ? "正在等待当前任务停止" : "停止当前任务  ⌘.";
   $("#steer-button").hidden = !active;
   const sendGlyph = active ? "enqueue" : "send";
@@ -587,7 +565,7 @@ export function syncComposer() {
   );
   $("#input-hint").hidden = !active;
   $("#input-hint").textContent = stopping ? "停止后可发送下一条消息" : "Enter 排队 · ⌘Enter 引导";
-  const phase = submitting?.generation === switchVersion ? "submitting" : activePhase(run, state.session?.active_run);
+  const phase = sessionPhase(state.session?.session_id, state.session?.active_run);
   const strip = $("#work-indicator");
   strip.hidden = !phase;
   if (phase) {
@@ -650,7 +628,7 @@ export function syncComposer() {
   }
 }
 async function send() {
-  if (busySending) return;
+  if (state.openingSession || state.submissions.has(state.session?.session_id || "new")) return;
   if (isStopping()) return toast("正在停止，完成后可继续发送");
   const text = $("#prompt").value.trim();
   if (!text) return;
@@ -664,12 +642,12 @@ async function send() {
     attachments: [...state.attachments],
   };
   const visible = () => generation === switchVersion;
-  const clear = () => {
-    if (!preview || !state.drafts.get(originalId) || state.drafts.get(originalId).trim() === text) state.drafts.delete(originalId);
-    state.composerDrafts?.delete(originalId);
-    if (state.session?.session_id) state.composerDrafts?.delete(state.session.session_id);
-    if (visible()) {
-      if (!preview) $("#prompt").value = "";
+  const clearSubmitted = (sid) => {
+    for (const key of new Set([originalId, sid])) {
+      consumeSubmittedDraft(key, text, controls.attachments);
+    }
+    if (state.session?.session_id === sid || (visible() && !state.session)) {
+      if (!preview && $("#prompt").value.trim() === text) $("#prompt").value = "";
       $("#prompt").style.height = "";
       state.attachments = state.attachments.filter(a => !controls.attachments.includes(a));
       syncComposer();
@@ -678,9 +656,10 @@ async function send() {
   };
   const alreadyActive = state.runs.get(originalId)?.active || state.session?.active_run?.active;
   const preview = !alreadyActive && controls.mode !== "goal" ? newRun(originalId, null) : null;
-  busySending = true;
+  let admissionId = originalId;
+  state.submissions.add(admissionId);
+  syncComposer();
   if (preview) {
-    submitting = {generation};
     appendMessage({role:"user", content:text});
     preview.node = appendMessage(preview.message);
     $("#prompt").value = "";
@@ -690,7 +669,15 @@ async function send() {
   try {
     const session = await ensureSession(),
       sid = session.session_id;
+    if (sid !== admissionId) {
+      state.submissions.delete(admissionId);
+      admissionId = sid;
+      state.submissions.add(sid);
+      renderSessions();
+      syncComposer();
+    }
     if (preview) preview.sessionId = sid;
+    const attachments = await encodeAttachments(controls.attachments);
     const existing = state.runs.get(sid);
     if (existing?.active || session.active_run?.active) {
       await api(`/api/runs/${sid}/queue`, {
@@ -698,10 +685,10 @@ async function send() {
         body: {
           mode: "viniper",
           message: text,
-          attachments: controls.attachments,
+          attachments,
         },
       });
-      clear();
+      clearSubmitted(sid);
       if (typeof refreshQueue === "function") void refreshQueue(sid).catch(() => {});
       toast("已加入待发送队列");
       return;
@@ -717,14 +704,14 @@ async function send() {
           model: controls.model,
           reasoning: controls.reasoning,
           skills: controls.skills,
-          attachments: controls.attachments,
+          attachments,
         },
       });
       await api(`/api/goals/${result.goal.id}`, {
         method: "PATCH",
         body: { action: "continue" },
       });
-      clear();
+      clearSubmitted(sid);
       if (visible()) await refreshGoalBanner();
       toast("目标已开始，可随时暂停");
       return;
@@ -736,20 +723,11 @@ async function send() {
       reasoning: controls.reasoning,
       task_mode: controls.mode,
       skills: controls.skills,
-      attachments: controls.attachments,
+      attachments,
     };
-    const response = await fetch(`/api/runs/${sid}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.detail || "发送失败");
-    }
-    clear();
+    const response = await globalThis.AgentStream.startRun(fetch, sid, payload);
+    clearSubmitted(sid);
     const run = preview || newRun(sid, null);
-    submitting = null;
     run.sessionId = sid;
     run.runId = response.headers.get("X-Viniper-Run-Id");
     run.phase = "starting";
@@ -772,14 +750,49 @@ async function send() {
         rememberDraft();
       } else {
         const key = preview.sessionId;
-        state.drafts.set(key, [text, state.drafts.get(key)].filter(Boolean).join("\n"));
+        const saved = state.drafts.get(key);
+        state.drafts.set(key, {...saved, text:[text, saved?.text].filter(Boolean).join("\n")});
       }
     }
     toast(error.message, true);
   } finally {
-    submitting = null;
-    busySending = false;
+    state.submissions.delete(admissionId);
+    renderSessions();
     syncComposer();
+  }
+}
+
+function checkAttachmentLimits(files) {
+  const limits = state.status?.attachment_limits;
+  if (!limits) return;
+  const describe = bytes => bytes < 1024 ? `${bytes} B` : bytes < 1048576
+    ? `${Number((bytes / 1024).toFixed(1))} KB` : `${Number((bytes / 1048576).toFixed(1))} MB`;
+  if (files.some(file => file.size > limits.per_file_bytes))
+    throw new Error(`单个附件不能超过 ${describe(limits.per_file_bytes)}`);
+  if (files.reduce((total, file) => total + file.size, 0) > limits.total_bytes)
+    throw new Error(`本次附件合计不能超过 ${describe(limits.total_bytes)}`);
+}
+
+async function encodeAttachments(files) {
+  checkAttachmentLimits(files);
+  const attachments = [];
+  for (const file of files) {
+    const data = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = reader.onabort = () => reject(new Error(`无法读取附件「${file.name}」，请重新选择文件。`));
+      reader.readAsDataURL(file);
+    });
+    attachments.push({ name: file.name, type: file.type, data });
+  }
+  return attachments;
+}
+
+function consumeSubmittedDraft(id, text, attachments = []) {
+  const saved = state.drafts.get(id);
+  if (saved?.text?.trim() === text) saved.text = "";
+  if (attachments.length && saved?.attachments) {
+    saved.attachments = saved.attachments.filter(a => !attachments.includes(a));
   }
 }
 
@@ -824,9 +837,7 @@ async function resumeRun(session) {
   run.message.stopping = run.stopRequested;
   run.interaction = snapshot.pending_interaction;
   state.runs.set(sid, run);
-  const response = await fetch(
-    `/api/runs/${sid}/events?${query({ run_id: run.runId, after_sequence: snapshot.sequence || 0 })}`,
-  );
+  const response = await globalThis.AgentStream.resumeRun(fetch, sid, run.runId, snapshot.sequence || 0);
   if (!response.ok) throw new Error("无法恢复正在进行的任务");
   syncComposer();
   void consume(response, run);
@@ -882,14 +893,17 @@ async function consume(response, run) {
             run.runId,
           );
           if (result.kind === "active") {
-            const candidate = await fetch(
-              `/api/runs/${encodeURIComponent(run.sessionId)}/events?${query({ run_id: run.runId, after_sequence: run.sequence })}`,
-            );
+            const candidate = await globalThis.AgentStream.resumeRun(fetch, run.sessionId, run.runId, run.sequence);
             if (!candidate.ok || !candidate.body) throw new Error(`重连失败 (${candidate.status})`);
             nextResponse = candidate;
             break;
           }
-          if (result.kind === "terminal" || result.kind === "replaced") {
+          if (result.kind === "terminal") {
+            projectEvent(run, {type: "done", status: result.run.status});
+            break;
+          }
+          if (result.kind === "replaced") {
+            run.replaced = true;
             run.done = true;
             break;
           }
@@ -907,6 +921,7 @@ async function consume(response, run) {
     }
   } catch (error) {
     run.error = true;
+    run.message.error = true;
     const text = `\n\n连接中断：${error.message}`;
     run.message.content += text;
     run.message.segments.push({ type: "text", content: text });
@@ -918,53 +933,59 @@ async function consume(response, run) {
     run.message.elapsed =
       run.message.elapsed || Math.round((Date.now() - run.started) / 1000);
     paintRun(run);
-    if (state.session?.session_id === run.sessionId) {
+    const stillSelected = () => state.session?.session_id === run.sessionId && state.runs.get(run.sessionId) === run;
+    if (stillSelected()) {
       state.session.active_run = null;
       syncComposer();
       try {
-        const updated = await api(`/api/sessions/${run.sessionId}`);
-        if (state.session?.session_id === run.sessionId) {
+        const updated = await api(`/api/sessions/${encodeURIComponent(run.sessionId)}`);
+        if (stillSelected()) {
           state.session = updated;
           renderMessages(updated.messages, { preserveView: true });
           syncComposer();
+          if (updated.active_run?.active && updated.active_run.run_id !== run.runId) {
+            void resumeRun(updated).catch(error => toast(error.message, true));
+          }
         }
       } catch {}
     }
     void loadSessions();
-    if (typeof announcePolite === "function") {
+    if (!run.replaced) {
       announcePolite(run.error ? "任务未完成" : run.message.cancelled ? "任务已停止" : "任务已完成");
+      window.viniperDesktop?.conversationCompleted();
     }
-    window.viniperDesktop?.conversationCompleted();
   }
 }
 async function steer() {
-  if (busySteering) return;
+  const sid = state.session?.session_id;
+  if (!sid || state.openingSession || state.guidanceRequests.has(sid)) return;
   const text = $("#prompt").value.trim();
   if (!text) {
     $("#prompt").focus();
     toast("输入要补充或纠正的方向，再点“引导”");
     return;
   }
-  const sid = state.session?.session_id,
-    generation = switchVersion;
-  if (!sid) return;
-  busySteering = true;
+  state.guidanceRequests.add(sid);
   syncComposer();
   try {
     await api(`/api/runs/${sid}/guidance`, {
       method: "POST", body: { message: text },
     });
-    if (generation === switchVersion && $("#prompt").value.trim() === text) $("#prompt").value = "";
-    toast("引导已发送，正在按新方向继续");
+    consumeSubmittedDraft(sid, text);
+    if (state.session?.session_id === sid) {
+      if ($("#prompt").value.trim() === text) $("#prompt").value = "";
+      toast("引导已发送，正在按新方向继续");
+    }
+    persistUiSessionState();
   } finally {
-    busySteering = false;
+    state.guidanceRequests.delete(sid);
     syncComposer();
   }
 }
 
 async function stop() {
   const sid = state.session?.session_id;
-  if (!sid || isStopping()) return;
+  if (state.openingSession || !sid || isStopping()) return;
   const run = state.runs.get(sid);
   if (run) {
     run.stopRequested = true;
@@ -1010,20 +1031,28 @@ async function permissionAnswer(action) {
   }
 }
 async function project() {
-  const current = state.session?.workdir || state.workdir;
+  const sid = state.session?.session_id;
+  const current = state.session?.workdir ?? state.workdir;
   const native = window.viniperDesktop?.chooseProject;
-  const set = async (workdir) => {
-    if (!workdir) return;
-    state.workdir = workdir;
-    if (!state.session) draftDirectory = workdir;
-    if (state.session) {
-      await api(`/api/sessions/${state.session.session_id}`, {
-        method: "PUT",
-        body: { workdir },
-      });
-      state.session.workdir = workdir;
+  const set = async (choice) => {
+    if (!choice) return;
+    let workdir = choice;
+    if (sid) {
+      const result = await updateSession(sid, {workdir:choice});
+      if (typeof result.session?.workdir !== "string") throw new Error("工作目录保存回执不完整，请重新打开会话核对。");
+      workdir = result.session.workdir;
+      sessionsRead.invalidate();
+      const row = state.sessions.find(item => item.id === sid);
+      if (row) row.workdir = workdir;
+    } else {
+      draftDirectory = workdir;
+      const draft = state.drafts.get("new");
+      if (draft) draft.workdir = workdir;
+      persistUiSessionState();
     }
-    $("#project-name").textContent = workdir.split("/").filter(Boolean).at(-1);
+    if (state.session?.session_id !== sid) return;
+    if (state.session) state.session.workdir = workdir;
+    state.workdir = workdir;
     syncComposer();
   };
   if (native) {
@@ -1040,6 +1069,9 @@ function sessionTarget(id = state.session?.session_id) {
   return state.sessions.find(session => session.id === id) ||
     (state.session?.session_id === id ? state.session : null);
 }
+function updateSession(id, fields) {
+  return api(`/api/sessions/${encodeURIComponent(id)}?view=summary`, {method:"PUT", body:fields});
+}
 function openSessionMenu(button, id) {
   const session = sessionTarget(id);
   if (session) showMenu(button, sessionMenuContent(session), { kind: "session" });
@@ -1054,10 +1086,7 @@ async function rename(id = state.session?.session_id) {
       onSubmit: async (data) => {
         const name = String(data.get("name") || "").trim();
         if (!name) throw new Error("请输入会话名称");
-        await api(`/api/sessions/${encodeURIComponent(id)}`, {
-          method: "PUT",
-          body: { name },
-        });
+        await updateSession(id, {name});
         if (state.session?.session_id === id) {
           state.session.name = name;
           if (state.view === "chat") $("#session-title").textContent = name;
@@ -1071,7 +1100,7 @@ async function pinSession(id = state.session?.session_id) {
   const session = sessionTarget(id);
   if (!session) return;
   const pinned = !session.pinned;
-  await api(`/api/sessions/${encodeURIComponent(id)}`, { method: "PUT", body: { pinned } });
+  await updateSession(id, {pinned});
   if (state.session?.session_id === id) state.session.pinned = pinned;
   await loadSessions();
   toast(pinned ? "已置顶会话" : "已取消置顶");
@@ -1084,10 +1113,10 @@ async function deleteSession(id = state.session?.session_id) {
   dialog("删除会话", `<p>删除“${escape(session.name)}”及其会话记录？项目文件会保留。</p>`, {
     label: "删除", danger: true,
     onSubmit: async () => {
-      await api(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
+      const result = await api(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (result?.cleanup_pending) toast("会话已移除，关联内容将在下次打开时继续清理");
       state.runs.delete(id);
-      state.composerDrafts?.delete(id);
-      state.queues?.delete(id);
+      forgetQueue(id);
       // loadSessions preserves any unsent input if this was the current chat.
       await loadSessions();
       state.drafts.delete(id);
@@ -1112,19 +1141,19 @@ async function showPlan() {
 }
 export async function refreshGoalBanner() {
   if (!state.session) {
+    goalRead.invalidate();
     $("#task-banner").hidden = true;
     return;
   }
   const sid = state.session.session_id;
-  const result = await api(
-    `/api/goals?${query({ session_id: sid, mode: "viniper" })}`,
-  );
-  if (state.session?.session_id !== sid) return;
-  const goal = result.goals?.find((g) => g.status !== "complete");
-  $("#task-banner").hidden = !goal;
-  if (goal)
-    $("#task-banner").innerHTML =
-      `${icon("target")}<div><strong>${escape(goal.title)}</strong><small>${escape(goal.current_step || goal.runtime_status)}</small></div><button class="text-button" data-goal-id="${goal.id}" data-task-action="${goal.status === "active" ? "stop" : "continue"}">${goal.status === "active" ? "暂停" : "继续"}</button><button class="icon-button" data-goal-id="${goal.id}" data-task-action="delete" aria-label="移除目标">${icon("close")}</button>`;
+  return goalRead.apply(api(`/api/goals?${query({ session_id: sid, mode: "viniper" })}`), result => {
+    if (state.session?.session_id !== sid) return;
+    const goal = result.goals?.find((g) => g.status !== "complete" && g.session_available !== false);
+    $("#task-banner").hidden = !goal;
+    if (goal)
+      $("#task-banner").innerHTML =
+        `${icon("target")}<div><strong>${escape(goal.title)}</strong><small>${escape(goal.current_step || goal.runtime_status)}</small></div><button class="text-button" data-goal-id="${escape(goal.id)}" data-task-action="${goal.status === "active" ? "stop" : "continue"}">${goal.status === "active" ? "暂停" : "继续"}</button><button class="icon-button" data-goal-id="${escape(goal.id)}" data-task-action="delete" aria-label="移除目标">${icon("close")}</button>`;
+  });
 }
 async function handleMenu(action, value) {
   closeMenu();
@@ -1158,7 +1187,7 @@ async function handleMenu(action, value) {
     const workdir = state.workdir, generation = switchVersion;
     editRoom(dialog, room, state.status?.models || [], state.model, async fields => {
       const result = room
-        ? await api("/api/sessions/" + room.session_id, {method:"PUT",body:fields})
+        ? await updateSession(room.session_id, fields)
         : await api("/api/sessions", {method:"POST",body:{...fields,mode:"viniper",discussion:true,workdir}});
       if (generation === switchVersion) {
         if (!room) { state.attachments = []; state.selectedSkills = []; }
@@ -1189,19 +1218,17 @@ async function handleMenu(action, value) {
     const nextModel = state.status.models.find(m => m.id === value);
     state.reasoning = selectedEffort(nextModel, nextModel?.reasoning_options?.includes("auto") ? state.session?.local_reasoning_preference : state.reasoning);
     rememberDraft();
-    await refreshModelNotice();
-    const sid = state.session?.session_id;
     syncComposer();
-    if (sid) {
-      const data = await api(
-        `/api/sessions/${sid}/usage?${query({ model: value })}`,
-      );
-      if (state.session?.session_id === sid && state.model === value) {
-        state.session.context_usage = data.usage;
+    const session = state.session;
+    const sid = session?.session_id;
+    const previousRun = state.runs.get(sid);
+    const usageRead = sid && contextRead.apply(api(`/api/sessions/${encodeURIComponent(sid)}/usage?${query({ model: value })}`), data => {
+      if (state.session === session && state.model === value && state.runs.get(sid) === previousRun) {
+        session.context_usage = data.usage;
         syncComposer();
       }
-    }
-
+    });
+    await Promise.all([refreshModelNotice(), usageRead]);
   } else if (action === "connection-settings") openPreference("connection-settings");
   else if (action === "extensions") view("extensions");
   else if (action === "rename") await rename(value || undefined);
@@ -1232,14 +1259,18 @@ function openPreference(section, field) {
   }).catch(() => {});
 }
 setupPreferenceSearch(openPreference);
-async function openRecord(kind, id) {
-  const target = ["skills","plugins"].includes(kind) ? "extensions" : "tasks";
-  await view(target);
-  if (state.view !== target) return;
-  if (!state[kind].some(record => record.id === id)) return toast("这项内容已变更，请重新查找", true);
+function showCatalogRecord(kind, id) {
+  viewRevision++;
   if (kind === "skills") return showSkill(id);
   if (kind === "plugins") return showPlugin(id);
   return showTask(kind,id);
+}
+async function openRecord(kind, id) {
+  const target = ["skills","plugins"].includes(kind) ? "extensions" : "tasks";
+  const loading = view(target, kind), revision = viewRevision;
+  if (!await loading || revision !== viewRevision || state.view !== target) return;
+  if (!state[kind].some(record => (record.id || record.filename) === id)) return toast("这项内容已变更，请重新查找", true);
+  return showCatalogRecord(kind, id);
 }
 const navigate = setupNavigator({ openRecord, openPreference, selectSession, view, newChat, jumpToMessage, openFile, closeMenu, toast, applyStarter });
 async function dispatch(action) {
@@ -1273,7 +1304,7 @@ async function dispatch(action) {
   if (action === "cancel-skill-edit") return cancelSkillEdit();
   if (action === "back-extensions") return backToExtensions();
   if (action === "use-skill") return useSelectedSkill();
-  if (action === "refresh-tasks") return loadTasks();
+  if (action === "refresh-tasks") return loadTasks(undefined, true);
   if (action === "reload-settings") return loadSettings();
   if (action === "discard-settings") return discardSettings();
   if (action === "refresh-extensions") return loadExtensions(true);
@@ -1315,7 +1346,7 @@ async function click(event) {
       return;
     }
     if (b.dataset.skillMode) return skillEditorMode(b.dataset.skillMode);
-    if (b.dataset.recordId) return showTask(b.dataset.recordKind,b.dataset.recordId);
+    if (b.dataset.recordId) return showCatalogRecord(b.dataset.recordKind,b.dataset.recordId);
     if (b.dataset.taskFilter) return selectTaskFilter(b.dataset.taskFilter);
     if (b.dataset.extensionFilter) {
       state.extensionFilter = b.dataset.extensionFilter;
@@ -1326,20 +1357,9 @@ async function click(event) {
       selectSettingsSection(b.dataset.settingsSection);
       return;
     }
-    if (b.dataset.cancelQueue) {
+    if (b.dataset.cancelQueue || b.dataset.retryQueue) {
       const sid = state.session?.session_id;
-      if (!sid) {
-        renderQueueItems([]);
-        return;
-      }
-      await api(
-        `/api/runs/${encodeURIComponent(sid)}/queue/${encodeURIComponent(b.dataset.cancelQueue)}`,
-        { method: "DELETE" },
-      );
-      const nextItems = (state.queues?.get(sid) || []).filter(item => String(item.id) !== b.dataset.cancelQueue);
-      state.queues?.set(sid, nextItems);
-      b.closest(".queued-message")?.remove();
-      $("#queue").hidden = !$("#queue").children.length;
+      if (sid) await changeQueuedItem(sid, b.dataset.retryQueue || b.dataset.cancelQueue, !!b.dataset.retryQueue);
       return;
     }
     if (b.dataset.view) {
@@ -1409,11 +1429,11 @@ async function click(event) {
       return;
     }
     if (b.dataset.skill) {
-      await showSkill(b.dataset.skill);
+      await showCatalogRecord("skills", b.dataset.skill);
       return;
     }
     if (b.dataset.plugin) {
-      showPlugin(b.dataset.plugin);
+      showCatalogRecord("plugins", b.dataset.plugin);
       return;
     }
     if (b.dataset.taskAction) {
@@ -1531,19 +1551,11 @@ document.addEventListener("keydown", (event) => {
     view("settings");
   }
 });
-$("#file-input").addEventListener("change", async () => {
+$("#file-input").addEventListener("change", event => {
   try {
-    for (const file of $("#file-input").files) {
-      if (file.size > 16 * 1024 * 1024)
-        throw new Error("单个附件不能超过 16 MB");
-      const data = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = reject;
-        reader.readAsDataURL(file);
-      });
-      state.attachments.push({ name: file.name, type: file.type, data });
-    }
+    const files = Array.from(event.target.files);
+    checkAttachmentLimits([...state.attachments, ...files]);
+    state.attachments.push(...files);
     rememberDraft();
     syncComposer();
   } catch (e) {
@@ -1580,8 +1592,8 @@ bindEffortControl($("#popover"), value => {
 });
 setupFunctionField($("#chat-view"));
 const restoredSessionId = restoreUiSessionState();
-if (!restoredSessionId && state.drafts.get("new")) {
-  $("#prompt").value = state.drafts.get("new");
+if (state.drafts.get("new")?.text) {
+  $("#prompt").value = state.drafts.get("new").text;
   resizePrompt();
 }
 await Promise.all([loadStatus(), loadSessions()]).catch((error) =>
@@ -1589,8 +1601,8 @@ await Promise.all([loadStatus(), loadSessions()]).catch((error) =>
 );
 if (restoredSessionId && state.sessions.some((s) => s.id === restoredSessionId)) {
   await selectSession(restoredSessionId).catch((error) => toast(error.message, true));
-} else if (state.drafts.get("new")) {
-  $("#prompt").value = state.drafts.get("new");
+} else if (state.drafts.get("new")?.text) {
+  $("#prompt").value = state.drafts.get("new").text;
   syncComposer();
 }
 async function backgroundPollTick() {
@@ -1613,7 +1625,7 @@ async function backgroundPollTick() {
       const listed = state.sessions.find((s) => s.id === sid);
       if (
         !settingsDialog.open && state.view === "chat" && listed?.active_run?.active &&
-        !state.runs.get(sid)?.active && !busySending
+        !state.runs.get(sid)?.active && !state.submissions.has(sid)
       ) {
         try {
           const fresh = await api(`/api/sessions/${encodeURIComponent(sid)}`);

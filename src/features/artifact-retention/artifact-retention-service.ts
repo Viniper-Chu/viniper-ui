@@ -1,6 +1,5 @@
-import { ManagedArtifactRecord } from "../../core/artifact-contracts";
-
-const DAY_MS = 24 * 60 * 60 * 1000;
+import { errorMessage } from "../../core/runtime-error-contracts";
+import { artifactExpiresAt, type ManagedArtifactRecord } from "../../core/artifact-contracts";
 
 export interface ArtifactRetentionSource {
   list(): ManagedArtifactRecord[] | Promise<ManagedArtifactRecord[]>;
@@ -21,12 +20,8 @@ export class ArtifactRetentionService {
     const result: ArtifactRetentionResult = { removed: [], skipped: [], failed: [] };
     const now = this.source.now?.() ?? Date.now();
     for (const record of await this.source.list()) {
-      if (!record.regenerable || record.retention === "never") {
-        result.skipped.push(record.id);
-        continue;
-      }
-      const days = record.retention === "7d" ? 7 : record.retention === "30d" ? 30 : 90;
-      if (now - record.createdAt < days * DAY_MS) {
+      const expiresAt = artifactExpiresAt(record);
+      if (record.regenerable !== true || expiresAt === null || now < expiresAt) {
         result.skipped.push(record.id);
         continue;
       }
@@ -34,7 +29,7 @@ export class ArtifactRetentionService {
         if ((await this.source.remove(record.id)) !== false) result.removed.push(record.id);
         else result.skipped.push(record.id);
       } catch (error) {
-        result.failed.push({ id: record.id, message: error instanceof Error ? error.message : String(error) });
+        result.failed.push({ id: record.id, message: errorMessage(error) });
       }
     }
     return result;

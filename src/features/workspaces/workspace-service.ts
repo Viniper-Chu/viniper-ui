@@ -1,3 +1,4 @@
+import { cloneJson } from "../../core/json-snapshot";
 import { join } from "node:path";
 import { newId } from "../../core/ids";
 import { WorkspacePersistence } from "../../core/ports";
@@ -7,12 +8,11 @@ import {
   WorkspacePreparationResult,
   WorkspaceSnapshot,
 } from "../../core/programming-contracts";
-import { GitService } from "../git/contracts";
-import { LocalGitService } from "../../platform/git/local-git-service";
+import { GitService, uniqueRelativePaths } from "../git/contracts";
 
 export interface WorkspaceServiceOptions {
   dataRoot?: string;
-  git?: GitService;
+  git: GitService;
   persistence?: WorkspacePersistence;
   now?: () => number;
   retentionDays?: number;
@@ -31,9 +31,9 @@ export class WorkspaceService {
   private readonly records = new Map<string, WorkspaceSnapshot>();
   private initialized = false;
 
-  constructor(options: WorkspaceServiceOptions = {}) {
+  constructor(options: WorkspaceServiceOptions) {
     this.dataRoot = options.dataRoot ?? join(process.cwd(), "codex", "运行残留", "p4-workspaces");
-    this.git = options.git ?? new LocalGitService({ managedRoot: join(this.dataRoot, "git-output") });
+    this.git = options.git;
     this.persistence = options.persistence;
     this.now = options.now ?? Date.now;
     this.retentionMs = (options.retentionDays ?? 7) * 24 * 60 * 60 * 1000;
@@ -117,16 +117,16 @@ export class WorkspaceService {
 
   snapshot(id: string): WorkspaceSnapshot | undefined {
     const record = this.records.get(id);
-    return record ? clone(record) : undefined;
+    return record ? cloneJson(record) : undefined;
   }
 
   list(): WorkspaceSnapshot[] {
-    return [...this.records.values()].sort((left, right) => left.createdAt - right.createdAt).map(clone);
+    return [...this.records.values()].sort((left, right) => left.createdAt - right.createdAt).map(cloneJson);
   }
 
   async recordOwnedPaths(id: string, paths: string[]): Promise<boolean> {
     const record = this.required(id);
-    const normalized = [...new Set(paths.map(normalizeRelative).filter(Boolean))];
+    const normalized = uniqueRelativePaths(paths);
     record.ownedPaths = [...new Set([...record.ownedPaths, ...normalized])];
     record.updatedAt = this.now();
     await this.persist();
@@ -256,12 +256,4 @@ export class WorkspaceService {
   private async persist(): Promise<void> {
     await this.persistence?.saveWorkspaces(this.list());
   }
-}
-
-function normalizeRelative(path: string): string {
-  return path.trim().replaceAll("\\", "/").replace(/^\.\//u, "").replace(/^\/+|\/+$/gu, "");
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
 }

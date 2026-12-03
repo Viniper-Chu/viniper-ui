@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from os import fstat
+from threading import Lock
 from typing import Any
+
+from atomic_file import atomic_text_writer
 
 
 @dataclass(frozen=True)
@@ -19,34 +22,35 @@ class AgentInstructionsSnapshot:
         return asdict(self)
 
 
+class InstructionConflict(ValueError):
+    def __init__(self, current):
+        super().__init__("规则已在其他位置修改，请核对磁盘版本。")
+        self.current = current
+
+
 class AgentInstructionsStore:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
+        self._writes = Lock()
 
     def read(self) -> AgentInstructionsSnapshot:
-        if not self.path.exists():
-            return AgentInstructionsSnapshot(str(self.path), "", False, None)
-        content = self.path.read_text(encoding="utf-8")
-        return AgentInstructionsSnapshot(
-            str(self.path),
-            content,
-            True,
-            self.path.stat().st_mtime,
-        )
-
-    def write(self, content: str) -> AgentInstructionsSnapshot:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
         try:
-            temporary.write_text(str(content), encoding="utf-8")
-            os.replace(temporary, self.path)
-        except Exception:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-        return self.read()
+            with self.path.open(encoding="utf-8") as stream:
+                return AgentInstructionsSnapshot(str(self.path), stream.read(), True, fstat(stream.fileno()).st_mtime)
+        except FileNotFoundError:
+            return AgentInstructionsSnapshot(str(self.path), "", False, None)
+
+    def write(self, content: str, *, original: str | None = None) -> AgentInstructionsSnapshot:
+        with self._writes:
+            if original is not None:
+                current = self.read()
+                if current.exists and current.content == content:
+                    return current
+                if current.content != original:
+                    raise InstructionConflict(current.content)
+            with atomic_text_writer(self.path) as stream:
+                stream.write(content)
+            return self.read()
 
 
-__all__ = ["AgentInstructionsSnapshot", "AgentInstructionsStore"]
+__all__ = ["AgentInstructionsSnapshot", "AgentInstructionsStore", "InstructionConflict"]

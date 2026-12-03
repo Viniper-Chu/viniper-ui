@@ -41,6 +41,7 @@ export interface EngineUsageSummary {
 }
 
 export interface TelemetrySnapshot {
+  pendingWrites?: number;
   sessions: SessionUsageSummary[];
   appCumulative: TokenUsage;
   engines: EngineUsageSummary[];

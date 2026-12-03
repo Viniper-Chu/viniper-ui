@@ -38,6 +38,7 @@ export interface ScheduleDefinition {
   enabled: boolean;
   nextRunAt?: number;
   lastRunAt?: number;
+  claimId?: string;
   status?: ScheduleStatus;
   overlapPending?: boolean;
   importedTimeZone?: boolean;
@@ -61,12 +62,13 @@ export interface ScheduleHistoryRecord {
   sessionId?: string;
   triggeredAt: number;
   source: "timer" | "manual" | "recovery";
-  status: "accepted" | "failed" | "pending";
+  status: "accepted" | "failed" | "pending" | "unknown";
   detail: string;
   missedCount?: number;
 }
 
 export interface SchedulerSnapshot {
+  lastError?: string;
   runtimeScope: "application-runtime";
   definitions: ScheduleDefinition[];
   history: ScheduleHistoryRecord[];

@@ -1,7 +1,7 @@
+import { NodeAgentFiles } from "../../src/platform/filesystem/node-agent-files";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createFileTools } from "../../src/features/files/file-tools";
-import { buildExternalCliCommand } from "../../src/platform/process/external-cli-window";
 import { WindowsFileOpener } from "../../src/platform/process/windows-file-opener";
 
 test("file.open is a computer-scoped managed tool and reports the native opener result", async () => {
@@ -11,7 +11,7 @@ test("file.open is a computer-scoped managed tool and reports the native opener 
       opened.push(path);
       return { ok: true, path };
     },
-  });
+  }, new NodeAgentFiles());
   assert.equal(tool.name, "file.open");
   assert.equal(tool.authorizationScope, "computer");
   assert.equal(tool.readOnly, false);
@@ -36,17 +36,4 @@ test("file opener rejects a relative path before starting any operating-system p
   const result = await new WindowsFileOpener().open("relative.pdf");
   assert.equal(result.ok, false);
   assert.equal(result.error?.code, "PATH_INVALID");
-});
-
-test("standalone CLI command binds the packaged CLI to the same data root and project", () => {
-  const command = buildExternalCliCommand({
-    executable: "C:\\Viniper\\Viniper workstation.exe",
-    cliEntry: "C:\\Viniper\\dist\\src\\platform\\cli\\main.js",
-    dataRoot: "C:\\Users\\fixture\\Viniper Data",
-    projectRoot: "D:\\Agent",
-  });
-  assert.match(command, /title Viniper CLI/u);
-  assert.match(command, /color 0B/u);
-  assert.match(command, /ELECTRON_RUN_AS_NODE=1/u);
-  assert.match(command, /--data-root "C:\\Users\\fixture\\Viniper Data" --project "D:\\Agent"/u);
 });

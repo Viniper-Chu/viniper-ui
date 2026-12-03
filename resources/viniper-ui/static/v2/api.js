@@ -1,3 +1,21 @@
+// Only the current read may publish a snapshot or report a load failure.
+export function latestSnapshot() {
+  let current = 0;
+  return {
+    invalidate() { current++; },
+    async apply(request, project) {
+      const revision = ++current;
+      let value;
+      try { value = await request; }
+      catch (error) {
+        if (revision === current) throw error;
+        return;
+      }
+      if (revision === current) project(value);
+    },
+  };
+}
+
 export async function api(path, { method = "GET", body, signal } = {}) {
   const response = await fetch(path, {
     method,
@@ -10,11 +28,11 @@ export async function api(path, { method = "GET", body, signal } = {}) {
     .json()
     .catch(() => ({ detail: `请求失败 (${response.status})` }));
   if (!response.ok)
-    throw new Error(
+    throw Object.assign(new Error(
       typeof result.detail === "string"
         ? result.detail
         : result.error || `请求失败 (${response.status})`,
-    );
+    ), {status:response.status, current:result.current ?? result.current_content});
   return result;
 }
 export const query = (values) =>
@@ -37,11 +55,12 @@ export const state = {
   view: "chat",
   status: null,
   session: null,
+  openingSession: false,
   sessions: [],
   runs: new Map(),
+  submissions: new Set(),
+  guidanceRequests: new Set(),
   drafts: new Map(),
-  composerDrafts: new Map(),
-  queues: new Map(),
   attachments: [],
   mode: "execute",
   model: "",
@@ -56,9 +75,13 @@ export const state = {
 
 export function composerContextUsage() {
   const run = state.runs.get(state.session?.session_id);
-  if (run?.active && run.usage) return run.usage;
   const saved = state.session?.context_usage;
-  if (saved && (!saved.model || saved.model === state.model || state.session?.discussion)) return saved;
+  const matchesSelection = saved && (!saved.model || saved.model === state.model || state.session?.discussion);
+  const current = run?.active && run.usage ? run.usage : matchesSelection ? saved : undefined;
+  if (current) return {...current,
+    used_tokens: current.source === "unavailable" ? undefined : current.used_tokens,
+    context_limit: current.context_limit || undefined,
+  };
   const model = state.status?.models?.find(item => item.id === state.model);
-  return {used_tokens: state.session ? undefined : 0, context_limit: model?.context_window || undefined};
+  return {source: "unavailable", context_limit: model?.context_window || undefined};
 }

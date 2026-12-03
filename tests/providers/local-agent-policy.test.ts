@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { loadLocalAgentPolicy, localRequestOverrides } from "../../src/features/local-models/local-agent-policy";
+import { loadLocalAgentPolicy, createNodeLocalDeployment } from "../../src/platform/runtime-host/local-deployment";
+import { localRequestOverrides } from "../../src/features/local-models/local-agent-policy";
 import { protocolRequest, runProtocolToolLoop, testProfile } from "./protocol-test-kit";
 import { toolsForCurrentTurn, relevantFileTools } from "../../src/features/runs/current-turn-tools";
 import { OpenAIChatProvider } from "../../src/features/providers/protocols/openai-chat/openai-chat-provider";
@@ -15,6 +17,10 @@ test("local policy stays deployment scoped, honors manual thinking and gates mix
   try {
     const path = join(root, "profile.json");
     await writeFile(path, JSON.stringify({ endpoint: "http://127.0.0.1:18080/v1", api_model: "qwen-local", context_tokens: 16384, compaction_trigger_tokens: 12288, output_limit: 4096, max_iterations: 96, thinking_control: { default: "medium", budget_message: "收束草稿，执行必要工具并核对结果。", budget_tokens: { low: 256, medium: 512, high_and_above: 1024 } }, auto_thinking: { enabled: true }, secret: "must-not-project" }));
+    for (const other of [
+      "http://127.0.0.1:19000/v1", "http://127.0.0.1:18080/other",
+      "http://127.0.0.1:18080/v1?route=alternate", "http://127.0.0.1:18080/v1#alternate",
+    ]) assert.equal(loadLocalAgentPolicy(other, path), undefined, other);
     const policy = loadLocalAgentPolicy("http://127.0.0.1:18080/v1/chat/completions", path)!;
     assert.equal(policy.contextTokens, 16384);
     assert.equal(policy.maxIterations, 96);
@@ -26,7 +32,6 @@ test("local policy stays deployment scoped, honors manual thinking and gates mix
       assert.equal(loadLocalAgentPolicy("http://127.0.0.1:18080/v1", path), undefined);
     }
     assert.equal(JSON.stringify(policy).includes("must-not-project"), false);
-    assert.equal(loadLocalAgentPolicy("http://127.0.0.1:19000/v1", path), undefined);
     const request = protocolRequest(testProfile("openai-chat", "http://127.0.0.1:18080/v1"), "qwen-local");
     request.currentUserText = "读取文件，输出严格 JSON 对象。";
     assert.equal(localRequestOverrides(request, policy).reasoning_budget_tokens, 512);
@@ -84,7 +89,7 @@ test("local provider serializes streams and forwards current manual reasoning to
     let active = 0, maxActive = 0, requestsStarted = 0;
     const bodies: any[] = [];
     const profile = testProfile("openai-chat", endpoint);
-    const provider = new OpenAIChatProvider({ ...providerOptions(profile, "qwen-local"), fetchImpl: async (_url, init) => {
+    const provider = new OpenAIChatProvider({ ...providerOptions(profile, "qwen-local"), localDeployment: createNodeLocalDeployment(), fetchImpl: async (_url, init) => {
       if (String(_url).endsWith("/apply-template")) return new Response(JSON.stringify({ prompt: String(init?.body) }));
       if (String(_url).endsWith("/tokenize")) return new Response(JSON.stringify({ tokens: [1, 2, 3] }));
       const body = JSON.parse(String(init?.body));
@@ -179,7 +184,7 @@ for (const nested of [false, true]) {
       assert.equal(effortOnWire(restored),"max");
       const efforts: string[] = [];
       const counted: string[] = [];
-      const provider = new OpenAIChatProvider({...providerOptions(profile, model), fetchImpl: async (url, init) => {
+      const provider = new OpenAIChatProvider({...providerOptions(profile, model), localDeployment: createNodeLocalDeployment(), fetchImpl: async (url, init) => {
         const body = JSON.parse(String(init?.body));
         if (String(url).endsWith("/apply-template")) {
           counted.push(effortOnWire(body));
@@ -223,3 +228,43 @@ for (const nested of [false, true]) {
     }
   });
 }
+
+test("desktop capabilities and Runtime agree on local endpoint, declared limits and default effort", async t => {
+  const root = await mkdtemp(join(process.cwd(), "codex/运行残留/local-contract-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, "profile.json");
+  const endpoint = "http://127.0.0.1/v1", complete = endpoint + "/chat/completions/";
+  const base = { endpoint, api_model: "fixture", context_tokens: 8192, compaction_trigger_tokens: 6144, output_limit: 1024, max_iterations: "unlimited" };
+  const cases = [
+    { query: complete, data: { ...base, endpoint: "http://127.0.0.1:80/v1/" }, normal: "medium" },
+    { query: endpoint, data: { ...base, thinking_control: { default: "max", budget_tokens: { low: 64, high: 256 } } }, normal: "high" },
+    { query: endpoint, data: { ...base, output_limit: 0 }, normal: null },
+    { query: endpoint, data: { ...base, max_iterations: true }, normal: null },
+    { query: endpoint, data: { ...base, api_model: "" }, normal: null },
+    { query: endpoint, data: { ...base, thinking_control: { default: 4 } }, normal: null },
+    { query: endpoint, data: { ...base, thinking_control: { budget_tokens: [] } }, normal: null },
+    { query: endpoint + "/elsewhere", data: base, normal: null },
+  ];
+  const observed = [];
+  for (const item of cases) {
+    await writeFile(file, JSON.stringify(item.data));
+    const policy = loadLocalAgentPolicy(item.query, file);
+    observed.push(policy?.defaultReasoning ?? null);
+  }
+  const ui = JSON.parse(execFileSync(process.platform === "win32" ? "python" : "python3", ["-I", "-B", "-c", `
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from local_agent_contract import local_agent_contract
+out = []
+for item in json.load(sys.stdin):
+    Path(sys.argv[2]).write_text(json.dumps(item["data"]), encoding="utf-8")
+    policy = local_agent_contract(item["query"])
+    out.append(policy["normal_reasoning"] if policy else None)
+print(json.dumps(out))
+`, join(process.cwd(), "resources/viniper-ui"), file], {
+    encoding: "utf8", input: JSON.stringify(cases), env: {...process.env, VINIPER_LOCAL_AGENT_PROFILE: file},
+  }));
+  const expected = cases.map(item => item.normal);
+  assert.deepEqual({ ui, runtime: observed }, { ui: expected, runtime: expected });
+});

@@ -1,3 +1,4 @@
+import { errorMessage } from "../../core/runtime-error-contracts";
 import { Worker } from "node:worker_threads";
 import { CodeCallRecord, CodeRunRequest, CodeRunResult, CodeSubcallResult } from "../../core/code-mode-contracts";
 
@@ -96,7 +97,7 @@ export class CodeRuntimeService {
           } catch (error) {
             const record = calls.find((item) => item.callId === callId)!;
             record.status = "failed";
-            record.textPreview = error instanceof Error ? error.message : String(error);
+            record.textPreview = errorMessage(error);
             worker.postMessage({ kind: "call-result", requestId: call.requestId, ok: false, error: record.textPreview });
           } finally {
             release();

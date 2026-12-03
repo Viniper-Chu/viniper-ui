@@ -5,18 +5,24 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-import os
 import threading
 import time
 import uuid
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Iterable
+from typing import Any, AsyncIterator, Callable
+
+from atomic_file import write_json
 
 
 class ActiveRunExists(RuntimeError):
     """Raised when a session already owns an active Agent run."""
+
+
+class SessionRemovalInProgress(RuntimeError):
+    """The session owner is waiting for deletion to finish."""
 
 
 class AgentRunJournal:
@@ -50,10 +56,7 @@ class AgentRunJournal:
         return {"version": 1, "runs": runs if isinstance(runs, dict) else {}}
 
     def _save(self, payload: dict[str, Any]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
-        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temporary, self.path)
+        write_json(self.path, payload)
 
     def begin(self, entry: dict[str, Any]) -> dict[str, Any]:
         session_id = str(entry.get("session_id") or "").strip()
@@ -181,13 +184,7 @@ class DurableInteractionStore:
         return payload
 
     def _save(self, payload: dict[str, Any]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.tmp")
-        try:
-            temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(temporary, self.path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        write_json(self.path, payload)
 
     @staticmethod
     def _key(session_id: str, request_id: str) -> str:
@@ -574,10 +571,17 @@ class AgentRunRecord:
     pending_interaction: dict[str, Any] | None = None
     awaiting_interaction_ack: dict[str, Any] | None = None
     cancel_requested: bool = False
+    consuming: bool = False
     terminal: bool = False
     had_error: bool = False
     saw_done: bool = False
     task: asyncio.Task[None] | None = None
+
+    @property
+    def outcome(self) -> str:
+        if self.cancel_requested:
+            return "cancelled"
+        return "failed" if self.had_error else "completed"
 
 
 class AgentRunCoordinator:
@@ -585,19 +589,26 @@ class AgentRunCoordinator:
 
     def __init__(
         self,
-        decode: Callable[[Any], Iterable[dict[str, Any]]] | None = None,
         *,
         max_events: int = 16384,
     ) -> None:
         self._records: dict[str, AgentRunRecord] = {}
-        self._decode = decode or self._default_decode
+        self._removing: set[str] = set()
         self._max_events = max(64, int(max_events))
 
-    @staticmethod
-    def _default_decode(value: Any) -> Iterable[dict[str, Any]]:
-        if isinstance(value, dict):
-            return [value]
-        return []
+    @contextmanager
+    def removing_session(self, session_id):
+        sid = str(session_id)
+        if sid in self._removing:
+            raise SessionRemovalInProgress("会话正在删除，请稍后再试。")
+        if self.has_active(sid):
+            raise ActiveRunExists("运行中的会话必须先停止，才能删除。")
+        self._removing.add(sid)
+        try:
+            yield
+            self._records.pop(sid, None)
+        finally:
+            self._removing.remove(sid)
 
     def start(
         self,
@@ -605,8 +616,11 @@ class AgentRunCoordinator:
         producer_factory: Callable[[], AsyncIterator[Any]] | AsyncIterator[Any],
         *,
         metadata: dict[str, Any] | None = None,
+        on_terminal: Callable[[str], None] | None = None,
     ) -> AgentRunRecord:
         sid = str(session_id)
+        if sid in self._removing:
+            raise SessionRemovalInProgress("会话正在删除，请稍后再试。")
         current = self._records.get(sid)
         if current is not None and not current.terminal:
             raise ActiveRunExists(f"session {sid} already has an active run")
@@ -616,10 +630,50 @@ class AgentRunCoordinator:
             metadata=copy.deepcopy(metadata or {}),
             events=deque(maxlen=self._max_events),
         )
+        loop = asyncio.get_running_loop()
         self._records[sid] = record
-        producer = producer_factory() if callable(producer_factory) else producer_factory
-        record.task = asyncio.create_task(self._consume(record, producer), name=f"viniper-agent-run:{sid}:{record.run_id}")
+        consumer = None
+        try:
+            producer = producer_factory() if callable(producer_factory) else producer_factory
+            consumer = self._consume(record, producer, on_terminal)
+            record.task = loop.create_task(consumer, name=f"viniper-agent-run:{sid}:{record.run_id}")
+        except BaseException:
+            if consumer is not None:
+                consumer.close()
+            if current is None:
+                del self._records[sid]
+            else:
+                self._records[sid] = current
+            raise
         return record
+
+    def start_session_turn(self, session_id, producer_factory, *, session, options, metadata, save_options=None, on_terminal=None):
+        """Install this turn's composer choices only while admitting its producer."""
+        previous = {key: session[key] for key in options if key in session}
+        applied = False
+        saving = False
+
+        def prepare():
+            nonlocal applied, saving
+            session.update(options)
+            applied = True
+            producer = producer_factory()
+            if save_options is not None:
+                saving = True
+                save_options()
+            return producer
+
+        try:
+            return self.start(session_id, prepare, metadata=metadata, on_terminal=on_terminal)
+        except BaseException:
+            if applied:
+                for key in options:
+                    session.pop(key, None)
+                session.update(previous)
+                if saving:
+                    # Replace a pending or already saved candidate with the restored settings.
+                    save_options()
+            raise
 
     def snapshot(self, session_id: str) -> dict[str, Any] | None:
         record = self._records.get(str(session_id))
@@ -758,6 +812,13 @@ class AgentRunCoordinator:
             "session_id": record.session_id,
         })
 
+    @staticmethod
+    def _interrupt_producer(record):
+        record.cancel_requested = True
+        if record.consuming and record.task is not asyncio.current_task():
+            record.consuming = False
+            record.task.cancel()
+
     async def cancel(self, session_id: str) -> bool:
         record = self._records.get(str(session_id))
         if record is None or record.terminal:
@@ -766,16 +827,15 @@ class AgentRunCoordinator:
             await self.request_cancel(session_id)
         task = record.task
         if task is not None and task is not asyncio.current_task() and not task.done():
-            task.cancel()
+            self._interrupt_producer(record)
             await asyncio.gather(task, return_exceptions=True)
         return True
 
     async def shutdown(self) -> None:
-        tasks = [record.task for record in self._records.values() if record.task and not record.task.done()]
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        records = [r for r in self._records.values() if r.task and not r.task.done()]
+        for record in records:
+            self._interrupt_producer(record)
+        await asyncio.gather(*(r.task for r in records), return_exceptions=True)
 
     _activity_phases = {
         "queue_dispatch": "starting", "thinking": "thinking", "thinking_delta": "thinking",
@@ -786,6 +846,8 @@ class AgentRunCoordinator:
     async def _publish(self, record: AgentRunRecord, payload: dict[str, Any]) -> dict[str, Any]:
         kind = payload.get("type")
         event = dict(payload) if kind in {"text", "thinking", "thinking_delta", "heartbeat", "working_status"} else copy.deepcopy(payload)
+        if kind == "done":
+            event["status"] = record.outcome
         phase = self._activity_phases.get(kind)
         if kind == "working_status":
             phase = event.get("phase") or "notice"
@@ -860,19 +922,31 @@ class AgentRunCoordinator:
             record.had_error = True
             record.status = "failed"
         elif event_type == "done":
+            if payload.get("status") == "failed":
+                record.had_error = True
+            elif payload.get("status") == "cancelled":
+                record.cancel_requested = True
             record.saw_done = True
             record.pending_interaction = None
             record.awaiting_interaction_ack = None
-            record.status = "cancelled" if record.cancel_requested else ("failed" if record.had_error else "completed")
+            record.status = record.outcome
 
-    async def _consume(self, record: AgentRunRecord, producer: AsyncIterator[Any]) -> None:
+    async def _consume(self, record: AgentRunRecord, producer: AsyncIterator[Any], on_terminal) -> None:
         try:
-            async for chunk in producer:
-                for payload in self._decode(chunk):
+            try:
+                if record.cancel_requested:
+                    return
+                record.consuming = True
+                async for payload in producer:
                     if not isinstance(payload, dict):
                         continue
                     self._project_event(record, payload)
                     await self._publish(record, payload)
+            finally:
+                record.consuming = False
+                close = getattr(producer, "aclose", None)
+                if close is not None:
+                    await close()
         except asyncio.CancelledError:
             record.cancel_requested = True
             record.status = "cancelled"
@@ -882,16 +956,22 @@ class AgentRunCoordinator:
             record.status = "failed"
             await self._publish(record, {"type": "error", "content": f"Agent 运行协调器失败：{exc}"})
         finally:
-            if not record.saw_done:
-                if not record.cancel_requested and not record.had_error:
+            if not record.saw_done and not record.cancel_requested and not record.had_error:
+                record.had_error = True
+                record.status = "failed"
+                await self._publish(record, {"type": "error", "content": "Agent 任务流意外结束。"})
+            if on_terminal is not None:
+                try:
+                    on_terminal(record.outcome)
+                except Exception:
                     record.had_error = True
-                    record.status = "failed"
-                    await self._publish(record, {"type": "error", "content": "Agent 任务流意外结束。"})
+                    await self._publish(record, {"type": "error", "content": "本轮已结束，会话状态暂未保存。"})
+            if not record.saw_done:
                 await self._publish(record, {"type": "done"})
             record.pending_interaction = None
             record.awaiting_interaction_ack = None
             record.terminal = True
             record.metadata["input_ready"] = False
-            record.status = "cancelled" if record.cancel_requested else ("failed" if record.had_error else "completed")
+            record.status = record.outcome
             async with record.condition:
                 record.condition.notify_all()

@@ -1,3 +1,4 @@
+import { errorMessage } from "../../core/runtime-error-contracts";
 import { spawn, ChildProcess } from "node:child_process";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -94,7 +95,7 @@ export class ManagedPluginProcessHost implements ExtensionProcessHost {
           if (!line) throw new Error("empty response");
           finish({ ok: true, value: JSON.parse(line) as unknown });
         } catch (error) {
-          finish({ ok: false, error: `EXTENSION_RESPONSE_INVALID:${error instanceof Error ? error.message : String(error)}` });
+          finish({ ok: false, error: `EXTENSION_RESPONSE_INVALID:${errorMessage(error)}` });
         }
       });
       child.stdin?.end(`${JSON.stringify(input.payload)}\n`);

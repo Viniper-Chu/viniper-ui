@@ -1,11 +1,11 @@
+import { errorMessage } from "../../core/runtime-error-contracts";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { PRODUCT_BADGE, PRODUCT_NAME } from "../../core/contracts";
 import { createHarnessApplication } from "../bootstrap/create-harness-application";
-import { acquireDataRootLease, DataRootLease } from "../persistence/data-root-lease";
 import { UnavailableSecretVault } from "../security/unavailable-secret-vault";
-import { createRuntimeClient, RuntimeApplicationClient, RuntimeOwner, startRuntimeOwner } from "../runtime-host/local-runtime-host";
+import { openRuntimeConnection, RuntimeConnection } from "../runtime-host/runtime-connection";
 import { DesktopApplication } from "../desktop/desktop-application";
 import { createCliApplicationPort } from "./application-port";
 import { CLI_EVENT_SCHEMA_VERSION, CLI_EXIT_CODE, CliOutputMode, CliPresenter } from "./contracts";
@@ -129,46 +129,30 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     return CLI_EXIT_CODE.usageError;
   }
 
-  let lease: DataRootLease | undefined;
-  let application: DesktopApplication | RuntimeApplicationClient | undefined;
-  let runtimeOwner: RuntimeOwner | undefined;
+  let connection: RuntimeConnection<DesktopApplication> | undefined;
   let controller: CliController | undefined;
   try {
-    try {
-      application = await createRuntimeClient(hostArguments.value.dataRoot);
-    } catch {
-      lease = await acquireDataRootLease(hostArguments.value.dataRoot, `${PRODUCT_NAME} CLI`);
+    const { dataRoot, projectRoot } = hostArguments.value;
+    connection = await openRuntimeConnection(dataRoot, `${PRODUCT_NAME} CLI`, async () => {
       const bundle = await createHarnessApplication({
-        dataRoot: hostArguments.value.dataRoot,
-        workingDirectory: hostArguments.value.projectRoot,
-        assetsRoot: resolve(__dirname, "../../../.."),
-        secretVault: new UnavailableSecretVault(),
-        approvalHostMode: "fail-closed",
+        dataRoot, workingDirectory: projectRoot, assetsRoot: resolve(__dirname, "../../../.."),
+        secretVault: new UnavailableSecretVault(), approvalHostMode: "fail-closed",
         defaultProjectAccess: { enabled: true, selectedBy: "cli-explicit" },
       });
-      runtimeOwner = await startRuntimeOwner({
-        dataRoot: hostArguments.value.dataRoot,
-        service: bundle.application,
-        ownerId: `${PRODUCT_NAME} CLI`,
-        lease,
-      });
-      lease = undefined;
-      application = bundle.application;
-    }
-    const port = createCliApplicationPort(application);
+      return bundle.application;
+    });
+    const port = createCliApplicationPort(connection.application);
     await port.openProjectSession(hostArguments.value.projectRoot);
     controller = new CliController(port, presenter);
     const outcome = await controller.executeInvocation(invocation.value);
     if (invocation.value.kind !== "interactive") return outcome.exitCode ?? CLI_EXIT_CODE.completed;
     return await runInteractive(controller);
   } catch (error) {
-    presenter.present(errorEvent(error instanceof Error ? error.message : String(error), "CLI_START_FAILED"));
+    presenter.present(errorEvent(errorMessage(error), "CLI_START_FAILED"));
     return CLI_EXIT_CODE.runFailed;
   } finally {
-    controller?.dispose();
-    await runtimeOwner?.dispose();
-    await application?.dispose();
-    await lease?.release();
+    try { controller?.dispose(); }
+    finally { await connection?.dispose(); }
   }
 }
 

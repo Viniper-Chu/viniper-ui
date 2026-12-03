@@ -1,3 +1,5 @@
+import { attachmentLinks } from "./file-actions.js";
+import { projectQueueEvent } from "./queue.js";
 import { escape, timeLabel, state, api } from "./api.js";
 import { icon } from "./icons.js";
 const $ = (s) => document.querySelector(s);
@@ -410,7 +412,7 @@ function messageMenu(extraClass = "") {
 }
 function messageHtml(message) {
   if (message.role === "user")
-    return `${message.content?.trim() ? messageMenu("reuse-prompt") : ""}<div class="user-content">${message.guidance ? `<span class="guidance-label">${icon("steer")}引导</span>` : ""}${escape(message.content)}${(message.attachments || []).map((a) => `<div><button class="file-link" data-file="${escape(a.path || "")}">${icon("file")}${escape(a.name || a.path)}</button></div>`).join("")}</div>`;
+    return `${message.content?.trim() ? messageMenu("reuse-prompt") : ""}<div class="user-content">${message.guidance ? `<span class="guidance-label">${icon("steer")}引导</span>` : ""}${escape(message.content)}${attachmentLinks(message.attachments)}</div>`;
   const parts = conversationTimeline(message), data = activityData(message, parts), content = copyAnswer(message);
   return `<strong class="discussion-author" data-speaker="${escape(message.speaker || "")}"${message.speaker ? "" : " hidden"}>${message.speaker ? authorMark(message.speaker, message.model) : ""}</strong><button class="turn-summary"${message.streaming || !data.expandable ? " hidden" : ""} data-toggle-thoughts aria-expanded="false"><span class="activity-label">${escape(data.label)}</span><small class="activity-count">${escape(data.count)}</small><span class="step-chevron">${icon("chevron")}</span></button><span class="turn-outcome"${!message.streaming && !data.expandable && data.outcome ? "" : " hidden"}>${escape(data.label)}</span><div class="turn-timeline">${timelineHtml(message, parts)}</div><div class="message-results">${resultFiles(message)}</div><div class="message-plan">${message.planned && !message.streaming ? '<button class="secondary-button" data-action="implement-plan" data-hint="将实施要求填入输入框">按此计划开始实施</button>' : ""}</div><div class="message-actions"${content.trim() ? "" : " hidden"}><time class="message-time">${escape(messageTime(message.created_at))}</time>${messageMenu()}</div>`;
 }
@@ -603,28 +605,15 @@ export function projectEvent(run, event) {
     run.message.model = event.model;
   }
   if (event.type === "assistant_start" && event.created_at) run.message.created_at = event.created_at;
-  if (event.type === "queue_removed") {
-    const itemId = String(event.item_id || "");
-    if (itemId && state.queues?.has(run.sessionId)) {
-      state.queues.set(run.sessionId, (state.queues.get(run.sessionId) || []).filter(item => String(item.id) !== itemId));
-    }
-    if (typeof document !== "undefined" && state.session?.session_id === run.sessionId) {
-      const box = $("#queue");
-      if (box) {
-        for (const el of box.querySelectorAll?.(".queued-message") || []) {
-          if (el.dataset?.queueId === itemId) el.remove();
-        }
-        box.hidden = !box.children?.length;
-      }
-    }
+  if (event.type === "queue_removed" || event.type === "queue_error") {
+    projectQueueEvent(run.sessionId, event);
     return;
   }
   if (event.type === "queue_dispatch") {
-    const dispatchedId = String(event.item?.id || "");
-    if (dispatchedId && state.queues?.has(run.sessionId)) {
-      state.queues.set(run.sessionId, (state.queues.get(run.sessionId) || []).filter(item => String(item.id) !== dispatchedId));
-    }
+    projectQueueEvent(run.sessionId, event);
     run.done = false;
+    run.error = false;
+    run.cancelAcknowledged = false;
     run.message = {
       role: "assistant",
       content: "",
@@ -635,13 +624,6 @@ export function projectEvent(run, event) {
     };
     if (!event.turn_started_at) run.started = Date.now();
     if (state.session?.session_id === run.sessionId) {
-      const box = typeof document !== "undefined" ? $("#queue") : null;
-      if (box && dispatchedId) {
-        for (const el of box.querySelectorAll?.(".queued-message") || []) {
-          if (el.dataset?.queueId === dispatchedId) el.remove();
-        }
-        box.hidden = !box.children?.length;
-      }
       appendMessage({ role: "user", content: event.item?.text || "" });
       run.node = appendMessage(run.message);
     }
@@ -682,8 +664,12 @@ export function projectEvent(run, event) {
   else if (type === "heartbeat") m.elapsed = Math.round((Date.now() - run.started) / 1000);
   else if (type === "turn_usage") {
     m.turn_usage = event.turn_usage;
-  } else if (type === "usage") run.usage = event.usage;
-  else if (["permission_request", "interaction_request"].includes(type))
+  } else if (type === "usage") {
+    run.usage = event.usage;
+    if (state.session?.session_id === run.sessionId && state.runs.get(run.sessionId) === run) {
+      state.session.context_usage = event.usage;
+    }
+  } else if (["permission_request", "interaction_request"].includes(type))
     { run.interaction = event; m.working = "等待确认"; }
   else if (["interaction_resolved", "permission_resolved"].includes(type))
     { run.interaction = null; m.working = "正在继续处理"; }
@@ -701,7 +687,11 @@ export function projectEvent(run, event) {
     m.streaming = false;
     m.stopping = false;
     if (event.thinking_elapsed_seconds > 0) m.thinking_elapsed_seconds = event.thinking_elapsed_seconds;
-    if (run.cancelAcknowledged) m.cancelled = true;
+    const status = event.status || (run.cancelAcknowledged ? "cancelled" : run.error ? "failed" : "completed");
+    m.cancelled = status === "cancelled";
+    run.error = status === "failed";
+    if (run.error) m.error ||= true;
+    else delete m.error;
     run.interaction = null;
   } else if (type === "steering") {
     run.steering = event.receipt;
@@ -783,10 +773,4 @@ export function decorateFiles(root, answer = false) {
       code.replaceWith(b);
     }
   });
-}
-export async function openFile(path) {
-  let value = path.replace(/(?::\d+){1,2}$/, "");
-  if (!/^(?:\/|~\/|[A-Za-z]:)/.test(value))
-    value = `${state.session?.workdir || state.workdir}/${value}`;
-  await api("/api/files/open", { method: "POST", body: { path: value } });
 }

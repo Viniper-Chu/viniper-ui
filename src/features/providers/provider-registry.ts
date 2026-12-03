@@ -4,55 +4,62 @@ import { ModelProvider } from "./model-provider";
 import { isProviderCapabilityEnabled } from "./provider-capabilities";
 import { PROVIDER_PROFILES } from "./profiles";
 
+interface Registration {
+  descriptor: ProviderDescriptor;
+  client?: (modelId?: string) => ModelProvider | undefined;
+}
+
+function copyDescriptor(descriptor: ProviderDescriptor): ProviderDescriptor {
+  return { ...descriptor, capabilities: [...descriptor.capabilities], models: descriptor.models.map(model => ({ ...model })) };
+}
+
 export class ProviderRegistry {
-  private readonly providers = new Map<string, ModelProvider>();
-  private readonly descriptors: ProviderDescriptor[];
+  private readonly entries = new Map<string, Registration>();
 
   constructor(demoDelayMs = 500, profiles: ProviderProfile[] = PROVIDER_PROFILES) {
-    const demo = new DemoProvider(demoDelayMs);
-    this.providers.set(demo.descriptor.id, demo);
-    this.descriptors = [demo.descriptor, ...profiles.map(profilePlaceholder)];
+    this.register(new DemoProvider(demoDelayMs));
+    for (const profile of profiles) this.registerDescriptor(profilePlaceholder(profile));
   }
 
-  get(id: string): ModelProvider {
-    const provider = this.providers.get(id);
+  find(id: string, modelId?: string): ModelProvider | undefined {
+    return this.entries.get(id)?.client?.(modelId);
+  }
+
+  get(id: string, modelId?: string): ModelProvider {
+    const provider = this.find(id, modelId);
     if (!provider) throw new Error(`Provider '${id}' 尚未连接，请先完成模型配置。`);
     return provider;
   }
 
   list(): ProviderDescriptor[] {
-    return this.descriptors.map((descriptor) => ({
-      ...descriptor,
-      capabilities: [...descriptor.capabilities],
-      models: descriptor.models.map((model) => ({ ...model })),
-    }));
+    return [...this.entries.values()].map(entry => copyDescriptor(entry.descriptor));
   }
 
-  register(provider: ModelProvider): void {
-    this.providers.set(provider.descriptor.id, provider);
-    const index = this.descriptors.findIndex((descriptor) => descriptor.id === provider.descriptor.id);
-    const descriptor = { ...provider.descriptor, capabilities: [...provider.descriptor.capabilities], models: [...provider.descriptor.models] };
-    if (index >= 0) this.descriptors[index] = descriptor;
-    else this.descriptors.push(descriptor);
+  register(provider: ModelProvider, forModel?: (modelId: string) => ModelProvider): void {
+    const descriptor = copyDescriptor(provider.descriptor);
+    const clients = new Map<string, ModelProvider>();
+    const models = new Set(descriptor.models.map(model => model.id));
+    this.entries.set(descriptor.id, { descriptor, client(modelId) {
+      if (!forModel || modelId === undefined) return provider;
+      if (!models.has(modelId)) return undefined;
+      const existing = clients.get(modelId);
+      if (existing) return existing;
+      const client = forModel(modelId);
+      clients.set(modelId, client);
+      return client;
+    } });
   }
 
   registerDescriptor(descriptor: ProviderDescriptor): void {
-    const index = this.descriptors.findIndex((item) => item.id === descriptor.id);
-    const copy = { ...descriptor, capabilities: [...descriptor.capabilities], models: descriptor.models.map((model) => ({ ...model })) };
-    if (index >= 0) this.descriptors[index] = copy;
-    else this.descriptors.push(copy);
+    this.entries.set(descriptor.id, { ...this.entries.get(descriptor.id), descriptor: copyDescriptor(descriptor) });
   }
 
   unregister(id: string): void {
-    if (id === "demo") return;
-    this.providers.delete(id);
-    const descriptor = this.descriptors.find((item) => item.id === id);
-    if (descriptor) {
-      descriptor.available = false;
-      descriptor.configuration = "not-connected";
-      descriptor.realCallsEnabled = false;
-      descriptor.models = [];
-    }
+    const entry = this.entries.get(id);
+    if (!entry || id === "demo") return;
+    this.entries.set(id, { descriptor: {
+      ...entry.descriptor, available: false, configuration: "not-connected", realCallsEnabled: false, models: [],
+    } });
   }
 }
 

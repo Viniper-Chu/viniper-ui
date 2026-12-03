@@ -1,9 +1,15 @@
+import { catalogReader } from "./catalog.js";
+import { captureListPosition, restoreListPosition } from "./list-position.js";
 import { state, api, escape, query } from "./api.js";
 import { icon } from "./icons.js";
 import { toolTitle } from "./conversation.js";
 import { ui } from "./ui.js";
 const $ = (s) => document.querySelector(s);
-let extensionLoad = 0;
+const extensionReader = catalogReader(["skills", "plugins"], (kind, rows) => {
+  if (rows) state[kind] = rows;
+  state.extensionStatus[kind] = rows ? "ready" : "error";
+  renderExtensions();
+});
 function skillIcon(skill) {
   const name = skill.command || skill.id || "";
   if (/math/.test(name)) return "math";
@@ -15,30 +21,12 @@ function skillIcon(skill) {
   if (/calendar|task/.test(name)) return "tasks";
   return "plan";
 }
-export async function loadExtensions(refresh = false) {
-  const generation = ++extensionLoad;
-  const q = query({
-    mode: "viniper",
-    session_id: state.session?.session_id || "",
-  });
+export function loadExtensions(refresh = false, waitFor) {
   state.extensionStatus = { skills: "loading", plugins: "loading" };
   state.skills = [];
   state.plugins = [];
   renderExtensions();
-  // Each source is independently useful. A busy Runtime must not hide
-  // local skills, and an earlier refresh must not overwrite a newer one.
-  await Promise.allSettled(["skills", "plugins"].map(async (kind) => {
-    try {
-      const data = await api(`/api/${kind}?${q}${refresh && kind === "skills" ? "&refresh=true" : ""}`, { signal: AbortSignal.timeout(15000) });
-      if (generation !== extensionLoad) return;
-      state[kind] = data[kind] || [];
-      state.extensionStatus[kind] = "ready";
-    } catch {
-      if (generation !== extensionLoad) return;
-      state.extensionStatus[kind] = "error";
-    }
-    renderExtensions();
-  }));
+  return extensionReader.read({sessionId: state.session?.session_id || "", refresh, waitFor});
 }
 function extensionEmpty(kind, emptyText) {
   const status = state.extensionStatus?.[kind];
@@ -106,9 +94,7 @@ export function renderExtensions() {
 }
 let detailVersion = 0;
 let selectedSkill = "";
-let detailOpener = null;
-let catalogTop = 0;
-let catalogOffset = 0;
+let catalogPosition = null;
 let skillRecord = null;
 let skillSession = "";
 let skillDetailTop = 0;
@@ -124,19 +110,16 @@ export function backToExtensions(restoreFocus = true) {
   detail.hidden = true;
   $("#extension-catalog").hidden = false;
   if (wasOpen && restoreFocus) {
-    $("#extensions-view").scrollTop = catalogTop;
-    const trigger = detailOpener && document.querySelector(detailOpener);
-    if (trigger) $("#extensions-view").scrollTop += trigger.getBoundingClientRect().top - catalogOffset;
-    (trigger || $("#extension-search")).focus({ preventScroll: true });
+    restoreListPosition($("#extensions-view"), catalogPosition, $("#extension-search"));
   }
 }
 
 function extensionDetail(title, glyph, selector) {
   detailVersion++;
-  detailOpener = selector;
   if ($("#extension-detail").hidden && $("#skill-editor").hidden) {
-    catalogTop = $("#extensions-view").scrollTop;
-    catalogOffset = document.querySelector(selector)?.getBoundingClientRect().top || 0;
+    catalogPosition = captureListPosition($("#extensions-view"), selector);
+  } else if (catalogPosition) {
+    catalogPosition.selector = selector;
   }
   $("#skill-editor").hidden = true;
   skillRecord = null;
@@ -262,7 +245,7 @@ export async function saveSkill() {
       method:"PUT", body:{original:skillRecord.content, content:form.elements.content.value},
     });
     if (generation !== detailVersion) return;
-    await loadExtensions(true);
+    await loadExtensions(true, "skills");
     if (generation !== detailVersion) return;
     await showSkill(id);
     $("#extensions-view").scrollTop = skillDetailTop;

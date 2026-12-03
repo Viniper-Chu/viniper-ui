@@ -1,5 +1,9 @@
+import { PendingOperations } from "./pending-operations";
+import { errorMessage } from "../../core/runtime-error-contracts";
+import { cloneOptionalJson } from "../../core/json-snapshot";
 import net from "node:net";
 import { dirname, join, resolve } from "node:path";
+import { lstat, unlink } from "node:fs/promises";
 import { lstatSync, mkdirSync, statSync } from "node:fs";
 import { acquireDataRootLease, DataRootBusyError, DataRootLease } from "../persistence/data-root-lease";
 import { AppSnapshot, AgentIntent, PermissionMode, RunSnapshot, SessionSnapshot } from "../../core/contracts";
@@ -15,7 +19,7 @@ import { SessionQuery, SessionQueryResult } from "../../core/session-query-contr
 import { MemoryCreateInput } from "../../core/memory-contracts";
 import { SmartRoutingStrategy } from "../../core/routing-contracts";
 import { StagedExtensionPackage } from "../../core/extension-contracts";
-import { ExtensionStageInput } from "../../features/extensions/extension-package-manager";
+import { ExtensionStageInput } from "../../core/extension-contracts";
 import { LspRequest, LspResult, LspSnapshot } from "../../core/lsp-contracts";
 import { SubagentReceipt, SubagentRequest, SubagentSnapshot, WorkflowDefinition, WorkflowRunInput, WorkflowRunSnapshot, WorkflowSnapshot } from "../../core/workflow-contracts";
 import { CompositionCenterSnapshot, CompositionPreset } from "../../core/composition-contracts";
@@ -84,6 +88,7 @@ export interface RuntimeOwnerOptions {
   service: RuntimeOwnerService;
   ownerId: string;
   lease?: DataRootLease;
+  shutdownApplication?: () => Promise<void>;
 }
 
 export interface RuntimeOwner {
@@ -110,12 +115,16 @@ export async function startRuntimeOwner(options: RuntimeOwnerOptions): Promise<R
     }
   }
   let endpoint: string;
+  const requests = new PendingOperations();
   const sockets = new Set<net.Socket>();
   const subscribers = new Set<net.Socket>();
   const writers = new Map<net.Socket, SocketOutboundWriter>();
   let revision = Date.now();
   let disposed = false;
-  let server: net.Server;
+  let server: net.Server | undefined;
+  let unsubscribe: (() => void) | undefined;
+  let closing: Promise<void> | undefined;
+  let readyToRelease = false;
   const sendSnapshot = (socket: net.Socket): void => {
     if (socket.destroyed) return;
     writers.get(socket)?.send({ kind: "update", revision, snapshot: withRevision(options.service.snapshot(), revision) });
@@ -140,6 +149,7 @@ export async function startRuntimeOwner(options: RuntimeOwnerOptions): Promise<R
       const connection = { negotiated: false };
       socket.setEncoding("utf8");
       socket.on("data", (chunk: string) => {
+        if (disposed) return;
         buffer += chunk;
         let newline = buffer.indexOf("\n");
         while (newline >= 0) {
@@ -147,10 +157,11 @@ export async function startRuntimeOwner(options: RuntimeOwnerOptions): Promise<R
           buffer = buffer.slice(newline + 1);
           newline = buffer.indexOf("\n");
           if (!line) continue;
-          void handleMessage(line, socket, connection, () => {
+          const request = handleMessage(line, socket, connection, () => {
             subscribers.add(socket);
             sendSnapshot(socket);
           });
+          requests.track(request);
         }
       });
       socket.on("close", () => {
@@ -164,26 +175,32 @@ export async function startRuntimeOwner(options: RuntimeOwnerOptions): Promise<R
         writers.delete(socket);
       });
     });
-    await listen(server, endpoint);
+    await listenForOwner(server, endpoint);
+    // subscribe can synchronously deliver the initial snapshot or throw.
+    unsubscribe = options.service.subscribe(broadcast);
   } catch (error) {
-    await lease.release().catch(() => undefined);
+    await closeOwner();
     throw error;
   }
 
-  const unsubscribe = options.service.subscribe(() => broadcast());
-  // The subscribe callback is intentionally allowed to establish revision 1.
-  return {
-    endpoint,
-    ownerId: options.ownerId,
-    async dispose(): Promise<void> {
-      if (disposed) return;
-      disposed = true;
-      unsubscribe();
+  return { endpoint, ownerId: options.ownerId, dispose: () => readyToRelease ? lease!.release() : closing ??= closeOwner() };
+
+  async function closeOwner(): Promise<void> {
+    disposed = true;
+    try {
+      unsubscribe?.();
+    } finally {
       for (const socket of sockets) socket.destroy();
-      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+      const listener = server;
+      if (listener?.listening) await new Promise<void>((done, reject) => {
+        listener.close(error => error ? reject(error) : done());
+      });
+      await requests.drain();
+      await options.shutdownApplication?.();
+      readyToRelease = true;
       await lease!.release();
-    },
-  };
+    }
+  }
 
   async function handleMessage(
     line: string,
@@ -205,7 +222,7 @@ export async function startRuntimeOwner(options: RuntimeOwnerOptions): Promise<R
         connection.negotiated = true;
         send({ kind: "response", id: message.id, ok: true, revision, negotiation, snapshot: withRevision(options.service.snapshot(), revision) });
       } catch (error) {
-        send({ kind: "response", id: message.id, ok: false, error: error instanceof Error ? error.message : String(error) });
+        send({ kind: "response", id: message.id, ok: false, error: errorMessage(error) });
       }
       return;
     }
@@ -231,7 +248,7 @@ export async function startRuntimeOwner(options: RuntimeOwnerOptions): Promise<R
       send({ kind: "response", id: message.id, ok: true, result, revision, ...(snapshot ? { snapshot } : {}) });
       if (message.method !== "snapshot") broadcast();
     } catch (error) {
-      send({ kind: "response", id: message.id, ok: false, error: error instanceof Error ? error.message : String(error) });
+      send({ kind: "response", id: message.id, ok: false, error: errorMessage(error) });
     }
   }
 }
@@ -245,7 +262,7 @@ export async function createRuntimeClient(dataRoot: string): Promise<RuntimeAppl
     return client;
   } catch (error) {
     await client.dispose();
-    throw new Error(`RUNTIME_OWNER_UNAVAILABLE: ${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(`RUNTIME_OWNER_UNAVAILABLE: ${errorMessage(error)}`);
   }
 }
 
@@ -262,11 +279,11 @@ export class RuntimeApplicationClient implements RuntimeOwnerService, CliApplica
 
   constructor(private readonly endpoint: string) {}
 
-  snapshot(): AppSnapshot { return clone(this.snapshotValue); }
+  snapshot(): AppSnapshot { return cloneOptionalJson(this.snapshotValue); }
   async getSnapshot(): Promise<AppSnapshot & { revision: number }> {
     const result = await this.call<AppSnapshot & { revision: number }>("snapshot");
-    this.snapshotValue = clone(result) as AppSnapshot & { revision: number };
-    return clone(this.snapshotValue);
+    this.snapshotValue = cloneOptionalJson(result) as AppSnapshot & { revision: number };
+    return cloneOptionalJson(this.snapshotValue);
   }
   subscribe(listener: (snapshot: AppSnapshot) => void): () => void {
     this.listeners.add(listener);
@@ -466,7 +483,7 @@ export class RuntimeApplicationClient implements RuntimeOwnerService, CliApplica
   }
 
   private acceptSnapshot(snapshot: AppSnapshot, revision: number): void {
-    this.snapshotValue = { ...clone(snapshot), revision } as AppSnapshot & { revision: number };
+    this.snapshotValue = { ...cloneOptionalJson(snapshot), revision } as AppSnapshot & { revision: number };
     for (const listener of this.listeners) listener(this.snapshot());
   }
 
@@ -591,6 +608,29 @@ function verifySocketDirectory(directory: string): void {
   }
 }
 
+// Called only after the writer lease has been acquired. Live listeners, foreign files and
+// endpoints whose state cannot be confirmed must remain untouched.
+async function listenForOwner(server: net.Server, endpoint: string): Promise<void> {
+  try { return await listen(server, endpoint); }
+  catch (error) {
+    if (process.platform === "win32" || (error as NodeJS.ErrnoException).code !== "EADDRINUSE") throw error;
+    const before = await lstat(endpoint, {bigint: true});
+    if (!before.isSocket() || before.uid !== BigInt(process.getuid!())) throw error;
+    const probe = net.createConnection(endpoint);
+    const refused = await new Promise<boolean>(resolveProbe => {
+      const finish = (stale: boolean) => { probe.destroy(); resolveProbe(stale); };
+      probe.once("connect", () => finish(false));
+      probe.once("error", (err: NodeJS.ErrnoException) => finish(err.code === "ECONNREFUSED"));
+      probe.setTimeout(1000, () => finish(false));
+    });
+    if (!refused) throw error;
+    const current = await lstat(endpoint, {bigint: true});
+    if (current.dev !== before.dev || current.ino !== before.ino || !current.isSocket()) throw error;
+    await unlink(endpoint);
+    await listen(server, endpoint);
+  }
+}
+
 function listen(server: net.Server, endpoint: string): Promise<void> {
   return new Promise((resolveListen, rejectListen) => {
     const onError = (error: Error) => { server.off("listening", onListening); rejectListen(error); };
@@ -606,9 +646,5 @@ function writeMessage(socket: net.Socket, message: object): void {
 }
 
 function withRevision(snapshot: AppSnapshot, revision: number): AppSnapshot {
-  return { ...clone(snapshot), revision };
-}
-
-function clone<T>(value: T): T {
-  return value === undefined ? value : JSON.parse(JSON.stringify(value)) as T;
+  return { ...cloneOptionalJson(snapshot), revision };
 }

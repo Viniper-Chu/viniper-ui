@@ -1,3 +1,4 @@
+import { errorMessage } from "../../core/runtime-error-contracts";
 import {
   LifecycleContext,
   LifecycleDecision,
@@ -40,7 +41,7 @@ export class LifecycleInterceptorService {
         failures.push({
           interceptorId: interceptor.id,
           source: interceptor.source,
-          detail: error instanceof Error ? error.message : String(error),
+          detail: errorMessage(error),
         });
       }
     }

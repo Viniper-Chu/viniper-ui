@@ -7,17 +7,29 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
+_STATIC = Path(__file__).parent / "static"
+REASONING_LEVELS = tuple(json.loads((_STATIC / "reasoning-levels.json").read_text(encoding="utf-8")))
+_DEFAULTS = json.loads((_STATIC / "local-deployment-defaults.json").read_text(encoding="utf-8"))
+_EFFORT_RANK = {name: index for index, name in enumerate(("off", *REASONING_LEVELS))}
+
+
+def local_profile_path():
+    return Path(os.environ.get('VINIPER_LOCAL_AGENT_PROFILE') or Path.home()/'本地模型/开发维护/server-profile.json')
+
+
 def _matching_deployment(base_url, model=None):
     try:
         def endpoint(value):
             url = urlsplit(value)
-            if url.username or url.password or url.query or url.fragment:
+            if url.scheme not in {"http", "https"} or url.username or url.password or url.query or url.fragment:
                 raise ValueError('Local deployment endpoint must not contain credentials, query or fragment')
-            return url.scheme, url.hostname, url.port, url.path.removesuffix('/chat/completions').rstrip('/')
+            port = url.port if url.port is not None else (443 if url.scheme == "https" else 80)
+            path = url.path.rstrip('/').removesuffix('/chat/completions').rstrip('/')
+            return url.scheme, url.hostname, port, path
         current = endpoint(base_url)
         if current[1] not in {'localhost', '127.0.0.1', '::1'}:
             return None
-        path = Path(os.environ.get('VINIPER_LOCAL_AGENT_PROFILE') or Path.home()/'本地模型/开发维护/server-profile.json')
+        path = local_profile_path()
         data = json.loads(path.read_text())
         if endpoint(data['endpoint']) != current or (model and model != data['api_model']):
             return None
@@ -43,9 +55,29 @@ def local_agent_contract(base_url, model=None):
         data = _matching_deployment(base_url, model)
         if not data:
             return None
-        control = data.get('thinking_control', {})
-        levels = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
-        default = control.get('default', 'medium')
+        def positive(value):
+            return (type(value) is int or (type(value) is float and value.is_integer())) and value > 0
+
+        if (not isinstance(data.get('api_model'), str) or not data['api_model'].strip()
+                or not all(positive(data.get(key)) for key in ('context_tokens', 'compaction_trigger_tokens', 'output_limit'))
+                or not (data.get('max_iterations') == 'unlimited' or positive(data.get('max_iterations')))):
+            return None
+        control = data.get('thinking_control')
+        if control is None:
+            control = {}
+        if not isinstance(control, dict):
+            return None
+        budgets = control.get('budget_tokens')
+        if budgets is None:
+            budgets = _DEFAULTS['budget_tokens']
+        if not isinstance(budgets, dict):
+            return None
+        levels = tuple(level for level in REASONING_LEVELS if level != 'none')
+        default = control.get('default')
+        if default is None:
+            default = _DEFAULTS['default_effort']
+        if not isinstance(default, str):
+            return None
         if default == 'off':
             default = 'none'
         aliases = {}
@@ -53,7 +85,7 @@ def local_agent_contract(base_url, model=None):
             supported = control.get('supported_efforts')
             if not isinstance(supported, list):
                 return None
-            options = [level for level in ('none', *levels) if level in supported]
+            options = [level for level in REASONING_LEVELS if level in supported]
             declared_aliases = control.get('effort_aliases', {})
             if isinstance(declared_aliases, dict):
                 aliases = {key: value for key, value in declared_aliases.items()
@@ -65,8 +97,7 @@ def local_agent_contract(base_url, model=None):
             if default not in options:
                 default = options[0]
         else:
-            budgets = control.get('budget_tokens', {'low': 256, 'medium': 512, 'high_and_above': 1024})
-            options = ['none'] + [level for level in levels if budgets.get(level, budgets.get('high_and_above') if level == 'high' else 0)]
+            options = ['none'] + [level for level in levels if positive(budgets.get(level, budgets.get('high_and_above') if level == 'high' else 0))]
         return {'model': data['api_model'], 'context_tokens': data['context_tokens'],
                 'compact_at_tokens': data['compaction_trigger_tokens'], 'output_tokens': data['output_limit'],
                 'max_iterations': data['max_iterations'],
@@ -100,11 +131,33 @@ def choose_local_effort(text, contract, *, task_mode="execute", attachments=Fals
     return normal
 
 
+def effective_turn_effort(preference, prompt, contract, session, *, group_member=False, attachments=False):
+    """Retain the local KV prefix across solo auto turns; group members choose independently."""
+    if not contract or preference != "auto":
+        if not group_member and preference != "auto":
+            session.pop("locked_local_auto_effort", None)
+        return preference
+
+    chosen = choose_local_effort(prompt, contract, task_mode=session.get("task_mode", "execute"),
+                                 attachments=attachments, skills=bool(session.get("selected_skills")))
+    if group_member:
+        return chosen
+    previous = session.get("locked_local_auto_effort")
+    if (isinstance(previous, str) and previous in contract["reasoning_options"]
+            and _EFFORT_RANK.get(previous, 0) > _EFFORT_RANK["none"]
+            and _EFFORT_RANK.get(previous, 0) >= _EFFORT_RANK.get(chosen, 0)
+            and any(isinstance(m, dict) and m.get("role") == "assistant" for m in session.get("messages", []))):
+        chosen = previous
+    if _EFFORT_RANK.get(chosen, 0) > _EFFORT_RANK["none"]:
+        session["locked_local_auto_effort"] = chosen
+    return chosen
+
+
 def local_model_notice(base_url, model=None):
     """Surface the matching deployment's deliberate stop, without restarting it."""
     if not _matching_deployment(base_url, model):
         return None
-    profile = Path(os.environ.get('VINIPER_LOCAL_AGENT_PROFILE') or Path.home()/'本地模型/开发维护/server-profile.json')
+    profile = local_profile_path()
     pause = profile.with_name('暂停运行.json')
     try:
         state = json.loads((profile.parent/'logs/server-state.json').read_text())

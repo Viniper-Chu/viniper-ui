@@ -1,5 +1,5 @@
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { CoordinationEnvelope } from "../../core/coordination-contracts";
 import {
   PersistedApplication,
@@ -18,7 +18,6 @@ import {
   PermissionAccessPersistence,
   RuntimeCommitReceipt,
   RuntimePersistence,
-  SchedulerPersistence,
   SecretReferencePersistence,
   TelemetryPersistence,
 } from "../../core/ports";
@@ -26,8 +25,22 @@ import { ScheduleDefinition, ScheduleHistoryRecord } from "../../core/scheduler-
 import { LegacyProviderConnectionSettings, ProviderConnectionSettings, SecretReference } from "../../core/security-contracts";
 import { RunUsageSnapshot } from "../../core/telemetry-contracts";
 
+export const legacyStoreFiles = {
+  snapshot: "sessions.json",
+  events: "events.ndjson",
+  coordination: "coordination.ndjson",
+  usage: "usage.ndjson",
+  schedules: "schedules.json",
+  scheduleHistory: "schedule-history.ndjson",
+  extensions: "extensions.json",
+  secretReferences: "secret-references.json",
+  providerSettings: "provider-settings.json",
+  trustedProjects: "trusted-projects.json",
+  workspaces: "workspaces/records.json",
+} as const;
+
 export class FileStore implements RuntimePersistence, CoordinationPersistence, TelemetryPersistence,
-  SchedulerPersistence, ExtensionPersistence, SecretReferencePersistence, ProviderSettingsPersistence,
+  ExtensionPersistence, SecretReferencePersistence, ProviderSettingsPersistence,
   PermissionAccessPersistence {
   readonly snapshotPath: string;
   readonly eventJournalPath: string;
@@ -40,17 +53,20 @@ export class FileStore implements RuntimePersistence, CoordinationPersistence, T
   readonly providerSettingsPath: string;
   readonly trustedProjectsPath: string;
 
+  // Legacy data roots can be opened by more than one handle in one process.
+  private static readonly extensionIO = new Map<string, Promise<void>>();
+
   constructor(private readonly rootDir: string) {
-    this.snapshotPath = join(rootDir, "sessions.json");
-    this.eventJournalPath = join(rootDir, "events.ndjson");
-    this.coordinationPath = join(rootDir, "coordination.ndjson");
-    this.usagePath = join(rootDir, "usage.ndjson");
-    this.schedulesPath = join(rootDir, "schedules.json");
-    this.scheduleHistoryPath = join(rootDir, "schedule-history.ndjson");
-    this.extensionsPath = join(rootDir, "extensions.json");
-    this.secretReferencesPath = join(rootDir, "secret-references.json");
-    this.providerSettingsPath = join(rootDir, "provider-settings.json");
-    this.trustedProjectsPath = join(rootDir, "trusted-projects.json");
+    this.snapshotPath = join(rootDir, legacyStoreFiles.snapshot);
+    this.eventJournalPath = join(rootDir, legacyStoreFiles.events);
+    this.coordinationPath = join(rootDir, legacyStoreFiles.coordination);
+    this.usagePath = join(rootDir, legacyStoreFiles.usage);
+    this.schedulesPath = join(rootDir, legacyStoreFiles.schedules);
+    this.scheduleHistoryPath = join(rootDir, legacyStoreFiles.scheduleHistory);
+    this.extensionsPath = join(rootDir, legacyStoreFiles.extensions);
+    this.secretReferencesPath = join(rootDir, legacyStoreFiles.secretReferences);
+    this.providerSettingsPath = join(rootDir, legacyStoreFiles.providerSettings);
+    this.trustedProjectsPath = join(rootDir, legacyStoreFiles.trustedProjects);
   }
 
   async load(): Promise<{ application: PersistedApplication; events: RuntimeEvent[] } | null> {
@@ -62,12 +78,16 @@ export class FileStore implements RuntimePersistence, CoordinationPersistence, T
       // array).  SQLite migration reads the journal separately in this case.
       if (!isPersistedApplicationShape(parsed)) return null;
       const application = migrateApplication(parsed);
-      const events = await readNdjson<RuntimeEvent>(this.eventJournalPath);
+      const events = await this.loadEvents();
       return { application, events };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw error;
     }
+  }
+
+  loadEvents(): Promise<RuntimeEvent[]> {
+    return readNdjson<RuntimeEvent>(this.eventJournalPath);
   }
 
   async saveSnapshot(application: PersistedApplication): Promise<void> {
@@ -80,10 +100,11 @@ export class FileStore implements RuntimePersistence, CoordinationPersistence, T
   }
 
   async commitEvent(event: RuntimeEvent, application: PersistedApplication): Promise<RuntimeCommitReceipt> {
-    const existing = (await readNdjson<RuntimeEvent>(this.eventJournalPath)).find((item) => item.id === event.id);
+    const events = await this.loadEvents();
+    const existing = events.find(item => item.id === event.id);
     if (existing) return { event: existing, duplicate: true };
-    const events = await readNdjson<RuntimeEvent>(this.eventJournalPath);
-    const committed = { ...event, sequence: Math.max(0, ...events.map((item) => item.sequence ?? 0)) + 1 };
+    const lastSequence = events.reduce((max, item) => Math.max(max, item.sequence ?? 0), 0);
+    const committed = { ...event, sequence: lastSequence + 1 };
     await this.appendEvent(committed);
     await this.saveSnapshot(withReplayCursor(application, committed));
     return { event: committed, duplicate: false };
@@ -112,20 +133,35 @@ export class FileStore implements RuntimePersistence, CoordinationPersistence, T
     };
   }
 
-  async saveSchedules(definitions: ScheduleDefinition[]): Promise<void> {
-    await this.writeJson(this.schedulesPath, definitions);
-  }
-
-  appendScheduleHistory(record: ScheduleHistoryRecord): Promise<void> {
-    return this.appendJsonLine(this.scheduleHistoryPath, record);
-  }
-
   loadExtensionMetadata(): Promise<PersistedExtensionMetadata> {
-    return readJson<PersistedExtensionMetadata>(this.extensionsPath, { enabledSkillsBySession: {} });
+    return this.withExtensionFile(() => this.readExtensionMetadata());
   }
 
   saveExtensionMetadata(metadata: PersistedExtensionMetadata): Promise<void> {
-    return this.writeJson(this.extensionsPath, metadata);
+    return this.withExtensionFile(() => this.writeJson(this.extensionsPath, metadata));
+  }
+
+  updateExtensionMetadata(update: (current: PersistedExtensionMetadata) => PersistedExtensionMetadata): Promise<void> {
+    return this.withExtensionFile(async () => {
+      const next = update(await this.readExtensionMetadata());
+      await this.writeJson(this.extensionsPath, next);
+    });
+  }
+
+  private withExtensionFile<T>(operation: () => Promise<T>): Promise<T> {
+    const key = resolve(this.extensionsPath);
+    const pending = FileStore.extensionIO.get(key) ?? Promise.resolve();
+    const result = pending.then(operation);
+    const release = () => {
+      if (FileStore.extensionIO.get(key) === settled) FileStore.extensionIO.delete(key);
+    };
+    const settled = result.then(release, release);
+    FileStore.extensionIO.set(key, settled);
+    return result;
+  }
+
+  private readExtensionMetadata(): Promise<PersistedExtensionMetadata> {
+    return readJson(this.extensionsPath, { enabledSkillsBySession: {} });
   }
 
   loadSecretReferences(): Promise<SecretReference[]> {

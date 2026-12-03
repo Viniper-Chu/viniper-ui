@@ -1,3 +1,5 @@
+import { cloneOptionalJson } from "../../core/json-snapshot";
+import { SerialOperations } from "../../core/serial-operations";
 import { TelemetryPersistence } from "../../core/ports";
 import {
   RunUsageSnapshot,
@@ -7,8 +9,6 @@ import {
 } from "../../core/telemetry-contracts";
 import { AgentEngineId, sessionAgentEngine } from "../../core/agent-engine-contracts";
 import { engineIdentityKey, engineScopeOf } from "../../core/engine-identity";
-
-export type TelemetryListener = (snapshot: TelemetrySnapshot) => void;
 
 const EMPTY_USAGE: TokenUsage = {
   input: 0,
@@ -24,7 +24,9 @@ const EMPTY_USAGE: TokenUsage = {
 
 export class TokenLedger {
   private readonly runs = new Map<string, RunUsageSnapshot>();
-  private readonly listeners = new Set<TelemetryListener>();
+  private readonly listeners = new Set<() => void>();
+  private readonly pending = new Map<string, RunUsageSnapshot>();
+  private readonly writes = new SerialOperations();
 
   constructor(
     private readonly persistence: TelemetryPersistence,
@@ -39,9 +41,9 @@ export class TokenLedger {
     this.publish();
   }
 
-  subscribe(listener: TelemetryListener): () => void {
+  onChange(listener: () => void): () => void {
     this.listeners.add(listener);
-    listener(this.snapshot());
+    listener();
     return () => this.listeners.delete(listener);
   }
 
@@ -75,8 +77,7 @@ export class TokenLedger {
       updatedAt: timestamp,
     };
     this.runs.set(engineIdentityKey(engineId, runId), record);
-    await this.persistence.appendUsage(clone(record));
-    this.publish();
+    await this.checkpoint(record);
   }
 
   updateEstimate(runId: string, usage: TokenUsage): void;
@@ -128,8 +129,7 @@ export class TokenLedger {
     record.usage = { ...normalizeUsage(usage), source: "provider" };
     record.status = "reconciled";
     record.updatedAt = this.now();
-    await this.persistence.appendUsage(clone(record));
-    this.publish();
+    await this.checkpoint(record);
   }
 
   async finishUnreconciled(runId: string): Promise<void>;
@@ -143,24 +143,58 @@ export class TokenLedger {
     if (!record || record.status !== "estimating") return;
     record.status = "unreconciled";
     record.updatedAt = this.now();
-    await this.persistence.appendUsage(clone(record));
+    await this.checkpoint(record);
+  }
+
+  private async checkpoint(record: RunUsageSnapshot): Promise<void> {
+    const key = engineIdentityKey(record.engineId!, record.runId);
+    this.pending.set(key, cloneOptionalJson(record));
+    await this.drain(key);
     this.publish();
   }
 
-  snapshot(): TelemetrySnapshot {
-    const sessionIds = [...new Set([...this.runs.values()].map((run) => run.sessionId))];
-    const sessions: SessionUsageSummary[] = sessionIds.map((sessionId) => {
-      const runs = [...this.runs.values()]
-        .filter((run) => run.sessionId === sessionId)
-        .sort((left, right) => left.startedAt - right.startedAt);
-      return {
-        engineId: runs[0]?.engineId ?? inferEngine(undefined, sessionId),
-        sessionId,
-        cumulative: sumUsage(runs.map((run) => run.usage)),
-        currentRun: clone([...runs].reverse().find((run) => run.status === "estimating")),
-        latestRun: clone(runs.at(-1)),
-      };
+  flush(): Promise<boolean> {
+    return this.drain();
+  }
+
+  private drain(preferred?: string): Promise<boolean> {
+    return this.writes.run(async () => {
+      const keys = new Set(preferred ? [preferred, ...this.pending.keys()] : this.pending.keys());
+      for (const key of keys) {
+        const receipt = this.pending.get(key);
+        if (!receipt) continue;
+        try {
+          await this.persistence.appendUsage(receipt);
+        } catch {
+          // A failed current write often means the store is offline. Keep the latest receipt per run.
+          if (key === preferred) break;
+          continue;
+        }
+        if (this.pending.get(key) === receipt) this.pending.delete(key);
+      }
+      return this.pending.size === 0;
     });
+  }
+
+  snapshot(): TelemetrySnapshot {
+    const groups = new Map<string, RunUsageSnapshot[]>();
+    for (const record of this.runs.values()) {
+      const key = engineIdentityKey(record.engineId!, record.sessionId);
+      const group = groups.get(key);
+      if (group) group.push(record);
+      else groups.set(key, [record]);
+    }
+    const sessions: SessionUsageSummary[] = [];
+    for (const runs of groups.values()) {
+      let latestRun = runs[0];
+      let currentRun: RunUsageSnapshot | undefined;
+      for (const run of runs) {
+        if (run.startedAt >= latestRun.startedAt) latestRun = run;
+        if (run.status === "estimating" && (!currentRun || run.startedAt >= currentRun.startedAt)) currentRun = run;
+      }
+      sessions.push({ engineId: latestRun.engineId, sessionId: latestRun.sessionId, latestRun, currentRun,
+        cumulative: sumUsage(runs.map(run => run.usage)) });
+    }
     const engines = (["viniper", "claude-code"] as const).map((engineId) => {
       const engineSessions = sessions.filter((session) => session.engineId === engineId);
       return {
@@ -169,15 +203,16 @@ export class TokenLedger {
         cumulative: sumUsage(engineSessions.map((session) => session.cumulative)),
       };
     });
-    return clone({
+    return cloneOptionalJson({
+      ...(this.pending.size ? { pendingWrites: this.pending.size } : {}),
       sessions,
-      appCumulative: sumUsage([...this.runs.values()].map((run) => run.usage)),
+      appCumulative: sumUsage(sessions.map(session => session.cumulative)),
       engines,
     });
   }
 
   getRun(engineId: AgentEngineId, runId: string): RunUsageSnapshot | undefined {
-    return clone(this.runs.get(engineIdentityKey(engineId, runId)));
+    return cloneOptionalJson(this.runs.get(engineIdentityKey(engineId, runId)));
   }
 
   private findRun(runId: string): RunUsageSnapshot | undefined {
@@ -188,8 +223,7 @@ export class TokenLedger {
   }
 
   private publish(): void {
-    const snapshot = this.snapshot();
-    for (const listener of this.listeners) listener(snapshot);
+    for (const listener of this.listeners) listener();
   }
 }
 
@@ -258,9 +292,4 @@ function optionalNumber(value: number | null | undefined): number | null {
 
 function safeNumber(value: number): number {
   return Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
-}
-
-function clone<T>(value: T): T {
-  if (value === undefined) return value;
-  return JSON.parse(JSON.stringify(value)) as T;
 }

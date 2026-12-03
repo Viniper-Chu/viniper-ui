@@ -1,14 +1,12 @@
-import { readdir, readFile, stat } from "node:fs/promises";
-import { basename, join, relative, resolve } from "node:path";
-import { ProjectIndexRecord, ProjectIndexResult, ProjectIndexSnapshot } from "../../core/project-index-contracts";
-import { Phase8Cp3Persistence } from "../../core/ports";
+import { sameProjectRoot } from "../../core/project-root";
+import { SerialOperations } from "../../core/serial-operations";
+import { cloneJson } from "../../core/json-snapshot";
+import { resolve } from "node:path";
+import { ProjectIndexFiles, ProjectIndexScope, ProjectIndexRecord, ProjectIndexResult, ProjectIndexSnapshot } from "../../core/project-index-contracts";
+import { ProjectIndexPersistence } from "../../core/ports";
 
-const NOISE = new Set([".git", "node_modules", "dist", "build", "out", "coverage", ".next", ".turbo"]);
-const PRIVATE_BASENAMES = new Set([
-  ".env", ".env.local", ".env.development", ".env.production", ".npmrc", ".pypirc", ".netrc", ".git-credentials",
-  "credentials", "credentials.json", "provider-settings.json", "secrets.json",
-]);
-const PRIVATE_SUFFIXES = [".key", ".pem", ".p12", ".pfx", ".ppk"];
+const FILE_POLICY_VERSION = 1;
+const SEARCH_LIMIT = 100;
 const DEFAULT_SNAPSHOT: ProjectIndexSnapshot = {
   explicit: false,
   status: "disabled",
@@ -20,216 +18,241 @@ const DEFAULT_SNAPSHOT: ProjectIndexSnapshot = {
   source: "index",
 };
 
-export class ProjectIndexService {
-  private state: ProjectIndexSnapshot = clone(DEFAULT_SNAPSHOT);
-  private root?: string;
-  private pendingPaths: string[] = [];
+type IndexJob = {
+  state: Omit<ProjectIndexSnapshot, "pendingPaths">;
+  remaining?: string[];
+  fileScope?: ProjectIndexScope;
+  discovery?: Promise<void>;
+  operations: SerialOperations;
+};
 
-  constructor(private readonly persistence?: Phase8Cp3Persistence, private readonly semanticAvailable = false) {}
+function indexJob(snapshot: ProjectIndexSnapshot): IndexJob {
+  const {pendingPaths, ...state} = cloneJson(snapshot);
+  return {state, remaining: pendingPaths?.reverse(), operations: new SerialOperations()};
+}
+
+function project(job: IndexJob): ProjectIndexSnapshot {
+  return {...cloneJson(job.state), ...(job.remaining ? {pendingPaths: [...job.remaining].reverse()} : {})};
+}
+
+export class ProjectIndexService {
+  private job = indexJob(DEFAULT_SNAPSHOT);
+  private readonly writes = new SerialOperations();
+
+  constructor(private readonly files: ProjectIndexFiles, private readonly persistence?: ProjectIndexPersistence, private readonly semanticAvailable = false) {}
 
   async initialize(): Promise<void> {
-    const saved = await this.persistence?.loadProjectIndexSnapshots();
-    const latest = saved?.at(-1);
-    if (latest) {
-      this.state = clone(latest);
-      this.root = latest.projectRoot;
-      this.pendingPaths = [...(latest.pendingPaths ?? [])];
+    const stored = await this.persistence?.loadLatestProjectIndexSnapshot();
+    if (!stored) return;
+    const {filePolicyVersion, fileScope, ...latest} = stored;
+    this.job = indexJob(latest);
+    const state = this.job.state;
+    if (state.status === "indexing") state.status = "paused";
+    if (!latest.explicit || !latest.projectRoot) return;
+    this.job.fileScope = await this.files.indexScope();
+    if (filePolicyVersion === FILE_POLICY_VERSION && JSON.stringify(fileScope) === JSON.stringify(this.job.fileScope)) return;
+    // A legacy cache predates the selected project's managed/private path boundary.
+    // Revalidate only its stored documents, keeping a paused build paused.
+    let paths;
+    try { paths = new Set(await this.files.listIndexPaths(latest.projectRoot)); }
+    catch {
+      state.records = [];
+      state.stalePaths = [];
+      state.status = "paused";
+      state.checkpoint = {processed: 0, total: 0};
+      this.job.remaining = undefined;
+      return;
     }
+    state.records = [];
+    for (const prior of latest.records) {
+      if (!paths.has(prior.path)) continue;
+      const record = await this.readRecord(latest.projectRoot, prior.path);
+      if (record) state.records.push(record);
+    }
+    state.stalePaths = state.stalePaths.filter(path => paths.has(path));
+    this.job.remaining = this.job.remaining?.filter(path => paths.has(path));
+    const processed = Math.max(0, state.checkpoint.processed - (latest.records.length - state.records.length));
+    state.checkpoint = {processed, total: processed + (this.job.remaining?.length ?? 0)};
+    state.revision++;
+    await this.persist(this.job);
   }
 
-  snapshot(): ProjectIndexSnapshot {
-    return clone(this.state);
-  }
+  snapshot(): ProjectIndexSnapshot { return project(this.job); }
 
   async build(projectRoot: string, explicit: boolean): Promise<ProjectIndexSnapshot> {
+    const revision = this.job.state.revision + 1;
+    if (this.job.state.status === "indexing") this.job.state.status = "paused";
+    const job = indexJob({...DEFAULT_SNAPSHOT, revision});
+    this.job = job;
     if (!explicit) {
-      this.pendingPaths = [];
-      this.state = { ...clone(DEFAULT_SNAPSHOT), revision: this.state.revision + 1 };
-      return this.snapshot();
+      await this.persist(job);
+      return project(job);
     }
-    this.root = resolve(projectRoot);
-    const paths = await this.collect(this.root);
-    this.state = {
-      projectRoot: this.root,
-      explicit: true,
-      status: "indexing",
-      revision: this.state.revision + 1,
-      records: [],
-      stalePaths: [],
-      semantic: { enabled: false, available: this.semanticAvailable },
-      checkpoint: { processed: 0, total: paths.length },
-      pendingPaths: [...paths],
-      source: "index",
-    };
-    this.pendingPaths = paths;
-    await this.processPending();
-    this.state.status = this.pendingPaths.length > 0 ? "paused" : "ready";
-    await this.persist();
-    return this.snapshot();
+    const root = resolve(projectRoot);
+    Object.assign(job.state, {projectRoot: root, explicit, status: "indexing"});
+    job.state.semantic.available = this.semanticAvailable;
+    job.discovery = (async () => {
+      job.fileScope = await this.files.indexScope();
+      const paths = await this.files.listIndexPaths(root);
+      job.remaining = paths.reverse();
+      job.state.checkpoint.total = paths.length;
+    })();
+    return this.scan(job);
   }
 
-  private async processPending(): Promise<void> {
-    while (this.pendingPaths.length > 0 && this.state.status !== "paused") {
-      const path = this.pendingPaths.shift()!;
-      this.state.pendingPaths = [...this.pendingPaths];
-      const record = await this.readRecord(this.root!, path);
-      if (record) this.state.records.push(record);
-      this.state.checkpoint.processed += 1;
-    }
+  private enqueue(job: IndexJob, operation: () => Promise<void>): Promise<ProjectIndexSnapshot> {
+    return job.operations.run(async () => {
+      await operation();
+      return project(job);
+    });
   }
 
-  async indexFile(projectRoot: string, path: string): Promise<ProjectIndexSnapshot> {
-    if (!this.state.explicit || !samePath(this.root, projectRoot)) return this.snapshot();
-    const normalized = normalizeRelative(path);
-    const record = await this.readRecord(this.root!, normalized);
-    this.state.records = this.state.records.filter((item) => item.path !== normalized);
-    if (record) this.state.records.push(record);
-    this.state.stalePaths = this.state.stalePaths.filter((item) => item !== normalized);
-    this.state.revision += 1;
-    await this.persist();
-    return this.snapshot();
+  private scan(job: IndexJob): Promise<ProjectIndexSnapshot> {
+    return this.enqueue(job, async () => {
+      const state = job.state;
+      try {
+        await job.discovery;
+        while (job === this.job && state.status === "indexing" && job.remaining?.length) {
+          // A pause checkpoint still owns the current path until its record has been committed.
+          const path = job.remaining.at(-1)!;
+          const record = await this.readRecord(state.projectRoot!, path);
+          if (job !== this.job || state.status !== "indexing") break;
+          job.remaining.pop();
+          if (record) state.records.push(record);
+          state.checkpoint.processed++;
+        }
+        if (job === this.job && !job.remaining?.length) state.status = "ready";
+      } catch (error) {
+        if (job === this.job) {
+          state.status = "failed";
+          await this.persist(job);
+        }
+        throw error;
+      }
+      await this.persist(job);
+    });
   }
 
-  async markDeleted(projectRoot: string, path: string): Promise<ProjectIndexSnapshot> {
-    if (!samePath(this.root, projectRoot)) return this.snapshot();
-    const normalized = normalizeRelative(path);
-    this.state.records = this.state.records.filter((item) => item.path !== normalized);
-    if (!this.state.stalePaths.includes(normalized)) this.state.stalePaths.push(normalized);
-    this.state.revision += 1;
-    await this.persist();
-    return this.snapshot();
+  indexFile(root: string, path: string): Promise<ProjectIndexSnapshot> { return this.updatePaths(root, undefined, path); }
+
+  markDeleted(root: string, path: string): Promise<ProjectIndexSnapshot> { return this.updatePaths(root, path); }
+
+  markRenamed(root: string, oldPath: string, newPath: string): Promise<ProjectIndexSnapshot> {
+    return this.updatePaths(root, oldPath, newPath);
   }
 
-  async markRenamed(projectRoot: string, oldPath: string, newPath: string): Promise<ProjectIndexSnapshot> {
-    await this.markDeleted(projectRoot, oldPath);
-    return this.indexFile(projectRoot, newPath);
+  private async updatePaths(root: string, removed?: string, updated?: string): Promise<ProjectIndexSnapshot> {
+    const job = this.job, state = job.state;
+    if (!state.explicit || !sameProjectRoot(state.projectRoot, root && resolve(root))) return project(job);
+    return this.enqueue(job, async () => {
+      if (job !== this.job) return;
+      const oldPath = removed === undefined ? undefined : normalizeRelative(removed);
+      const newPath = updated === undefined ? undefined : normalizeRelative(updated);
+      const record = newPath === undefined ? undefined : await this.readRecord(state.projectRoot!, newPath);
+      if (this.job !== job) return;
+      const touched = (path: string) => path === oldPath || path === newPath;
+      state.records = state.records.filter(item => !touched(item.path));
+      if (record) state.records.push(record);
+      state.stalePaths = state.stalePaths.filter(path => !touched(path));
+      if (oldPath !== undefined && oldPath !== newPath) state.stalePaths.push(oldPath);
+      if (job.remaining?.length) {
+        const before = job.remaining.length;
+        job.remaining = job.remaining.filter(path => !touched(path));
+        state.checkpoint.processed += before - job.remaining.length;
+      }
+      state.revision++;
+      await this.persist(job);
+    });
   }
 
-  async search(projectRoot: string, query: string): Promise<ProjectIndexResult> {
-    if (!this.state.explicit || !samePath(this.root, projectRoot) || this.state.status === "disabled") {
+  async search(projectRoot: string, query: string, scope: "indexed" | "selected-project" = "indexed"): Promise<ProjectIndexResult> {
+    const job = this.job, state = job.state;
+    const useIndex = state.explicit && sameProjectRoot(state.projectRoot, projectRoot && resolve(projectRoot)) && state.status !== "disabled";
+    if (!projectRoot.trim() || (!useIndex && scope !== "selected-project")) {
       return { results: [], source: "live-fallback", truncated: false };
     }
     const needle = query.trim().toLocaleLowerCase("zh-CN");
-    const results = this.state.records.flatMap((record) => {
-      const matches: ProjectIndexResult["results"] = [];
-      if (record.path.toLocaleLowerCase("zh-CN").includes(needle)) {
-        matches.push({ path: record.path, match: "path", snippet: record.path, source: "index" });
+    const matches = new Map<string, ProjectMatch>();
+    const append = (record: ProjectIndexRecord, source: ProjectMatch["source"]) => {
+      for (const hit of recordMatches(record, needle, source)) {
+        const key = JSON.stringify([hit.path, hit.match, hit.snippet]);
+        if (!matches.has(key)) matches.set(key, hit);
+        if (matches.size > SEARCH_LIMIT) break;
       }
-      if (record.symbols.some((symbol) => symbol.toLocaleLowerCase("zh-CN").includes(needle))) {
-        matches.push({ path: record.path, match: "symbol", snippet: record.symbols.find((symbol) => symbol.toLocaleLowerCase("zh-CN").includes(needle)) ?? needle, source: "index" });
-      }
-      const line = record.text.split(/\r?\n/u).find((item) => item.toLocaleLowerCase("zh-CN").includes(needle));
-      if (line) matches.push({ path: record.path, match: "text", snippet: line.slice(0, 240), source: "index" });
-      return matches;
-    }).slice(0, 100);
-    if (results.length > 0 && this.state.stalePaths.length === 0) {
-      return { results, source: "index", truncated: results.length >= 100 };
+    };
+    const stale = new Set(useIndex ? state.stalePaths : []);
+    for (const record of useIndex ? state.records : []) {
+      if (!record.stale && !stale.has(record.path)) append(record, "index");
+      if (matches.size > SEARCH_LIMIT) break;
     }
-    const live = await this.liveSearch(this.root, needle);
-    return { results: dedupe([...results, ...live]), source: "live-fallback", truncated: false };
+    let source: ProjectIndexResult["source"] = "index";
+    if (matches.size <= SEARCH_LIMIT && (!matches.size || stale.size || state.status !== "ready")) {
+      source = "live-fallback";
+      for (const path of await this.files.listIndexPaths(projectRoot)) {
+        if (useIndex && job !== this.job) break;
+        const record = await this.readRecord(projectRoot, path);
+        if (record) append(record, "live");
+        if (matches.size > SEARCH_LIMIT) break;
+      }
+    }
+    if (useIndex && job !== this.job) return {results: [], source: "live-fallback", truncated: false};
+    return {results: [...matches.values()].slice(0, SEARCH_LIMIT), source, truncated: matches.size > SEARCH_LIMIT};
   }
 
   async setSemanticEnabled(enabled: boolean): Promise<ProjectIndexSnapshot> {
-    this.state.semantic = { enabled: enabled && this.semanticAvailable, available: this.semanticAvailable };
-    this.state.revision += 1;
-    await this.persist();
-    return this.snapshot();
+    const job = this.job;
+    job.state.semantic = { enabled: enabled && this.semanticAvailable, available: this.semanticAvailable };
+    job.state.revision++;
+    await this.persist(job);
+    return project(job);
   }
 
   async pause(): Promise<ProjectIndexSnapshot> {
-    if (this.state.status === "indexing") this.state.status = "paused";
-    this.state.revision += 1;
-    await this.persist();
-    return this.snapshot();
+    const job = this.job;
+    if (job.state.status === "indexing") job.state.status = "paused";
+    job.state.revision++;
+    await this.persist(job);
+    return project(job);
   }
 
   async resume(): Promise<ProjectIndexSnapshot> {
-    if (this.state.status === "paused") {
-      this.state.status = "indexing";
-      this.state.revision += 1;
-      await this.processPending();
-      this.state.status = this.pendingPaths.length > 0 ? "paused" : "ready";
-      await this.persist();
-    }
-    return this.snapshot();
-  }
-
-  private async collect(root: string): Promise<string[]> {
-    const result: string[] = [];
-    const visit = async (directory: string): Promise<void> => {
-      const entries = await readdir(directory, { withFileTypes: true });
-      for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name, "en"))) {
-        const relativePath = normalizeRelative(relative(root, join(directory, entry.name)));
-        if (isBlocked(relativePath)) continue;
-        const absolute = join(directory, entry.name);
-        if (entry.isDirectory()) await visit(absolute);
-        else if (entry.isFile()) result.push(relativePath);
-      }
-    };
-    await visit(root);
-    return result;
+    const job = this.job;
+    if (job.state.status !== "paused") return project(job);
+    if (!job.remaining && job.state.projectRoot) return this.build(job.state.projectRoot, true);
+    job.state.status = "indexing";
+    job.state.revision++;
+    return this.scan(job);
   }
 
   private async readRecord(root: string, path: string): Promise<ProjectIndexRecord | undefined> {
-    if (isBlocked(path)) return undefined;
-    try {
-      const absolute = join(root, path);
-      const metadata = await stat(absolute);
-      if (!metadata.isFile() || metadata.size > 128 * 1024) return undefined;
-      const text = await readFile(absolute, "utf8");
-      const symbols = [...text.matchAll(/\b(?:export\s+)?(?:function|class|interface|const|let|type)\s+([\w\u4e00-\u9fff$]+)/gu)]
-        .map((match) => match[1]);
-      return { path, modifiedAt: metadata.mtimeMs, text, symbols, stale: false };
-    } catch {
-      return undefined;
-    }
+    const file = await this.files.readIndexFile(root, path);
+    if (!file) return undefined;
+    const symbols = [...file.text.matchAll(/\b(?:export\s+)?(?:function|class|interface|const|let|type)\s+([\w\u4e00-\u9fff$]+)/gu)]
+      .map(match => match[1]);
+    return {...file, symbols, stale: false};
   }
 
-  private async liveSearch(root: string | undefined, query: string): Promise<ProjectIndexResult["results"]> {
-    if (!root) return [];
-    const paths = await this.collect(root);
-    const matches: ProjectIndexResult["results"] = [];
-    for (const path of paths) {
-      const record = await this.readRecord(root, path);
-      if (!record) continue;
-      if (record.path.toLocaleLowerCase("zh-CN").includes(query)) matches.push({ path, match: "path", snippet: path, source: "live" });
-      const line = record.text.split(/\r?\n/u).find((item) => item.toLocaleLowerCase("zh-CN").includes(query));
-      if (line) matches.push({ path, match: "text", snippet: line.slice(0, 240), source: "live" });
-    }
-    return matches.slice(0, 100);
+  private async persist(job: IndexJob): Promise<void> {
+    if (job !== this.job || !this.persistence) return;
+    if (job.state.status === "indexing" || job.state.status === "paused") await job.discovery;
+    if (job !== this.job) return;
+    const snapshot = project(job);
+    await this.writes.run(() => this.persistence!.saveProjectIndexSnapshot({...snapshot, filePolicyVersion: FILE_POLICY_VERSION, fileScope: job.fileScope}));
   }
-
-  private async persist(): Promise<void> {
-    if (this.state.projectRoot) await this.persistence?.saveProjectIndexSnapshot(this.snapshot());
-  }
-}
-
-function isBlocked(path: string): boolean {
-  const segments = path.split("/").filter(Boolean);
-  if (segments.some((segment) => NOISE.has(segment))) return true;
-  const name = basename(path).toLocaleLowerCase();
-  if (PRIVATE_BASENAMES.has(name) || PRIVATE_SUFFIXES.some((suffix) => name.endsWith(suffix))) return true;
-  return false;
 }
 
 function normalizeRelative(path: string): string {
   return path.replace(/[\\]+/gu, "/").replace(/^\.\//u, "");
 }
 
-function samePath(left: string | undefined, right: string | undefined): boolean {
-  return Boolean(left && right && resolve(left) === resolve(right));
-}
+type ProjectMatch = ProjectIndexResult["results"][number];
 
-function dedupe(values: ProjectIndexResult["results"]): ProjectIndexResult["results"] {
-  const seen = new Set<string>();
-  return values.filter((item) => {
-    const key = `${item.path}|${item.match}|${item.snippet}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
+function* recordMatches(record: ProjectIndexRecord, needle: string, source: ProjectMatch["source"]): Iterable<ProjectMatch> {
+  const includes = (value: string) => value.toLocaleLowerCase("zh-CN").includes(needle);
+  const {path} = record;
+  if (includes(path)) yield {path, match: "path", snippet: path, source};
+  const symbol = record.symbols.find(includes);
+  if (symbol) yield {path, match: "symbol", snippet: symbol, source};
+  const line = record.text.split(/\r?\n/u).find(includes);
+  if (line) yield {path, match: "text", snippet: line.slice(0, 240), source};
 }

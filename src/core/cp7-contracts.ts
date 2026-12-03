@@ -114,3 +114,35 @@ export interface ProductSettingsSnapshot {
   updateChannel: UpdateChannel;
   geminiServerStateEnabled: boolean;
 }
+
+export const MAX_RUN_CONCURRENCY = 8;
+
+export function isRunConcurrency(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= MAX_RUN_CONCURRENCY;
+}
+
+export const DEFAULT_PRODUCT_SETTINGS: Readonly<ProductSettingsSnapshot> = Object.freeze({
+  closeBehavior: "ask",
+  maxConcurrentRuns: 3,
+  notificationsEnabled: true,
+  soundEnabled: false,
+  retentionDays: "never",
+  memoryWarningRatio: 0.8,
+  memoryStaleDays: 90,
+  diagnosticsConsent: false,
+  providerNetworkMode: "system",
+  providerStatusVisible: true,
+  localModelsEnabled: true,
+  localModelConcurrency: 1,
+  updateChannel: "preview",
+  geminiServerStateEnabled: false,
+});
+
+/** Host-owned IO for confirmed archive transfers. The credential lane only needs text IO. */
+export interface TransferFiles {
+  readText(path: string): Promise<string>;
+  publishText(path: string, content: string): Promise<void>;
+  stageArchive(sourcePath: string): Promise<{ stagingId: string; path: string }>;
+  readStaged(stagingId: string): Promise<string>;
+  discardStaged(stagingId: string): Promise<void>;
+}

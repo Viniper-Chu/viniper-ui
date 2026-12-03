@@ -1,9 +1,10 @@
+import { MemoryExtensionStore } from "../fixtures/memory-extension-store";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { LoadedSkill, PersistedExtensionMetadata, SkillMetadata } from "../../src/core/extension-contracts";
-import { ExtensionPersistence, SkillSource } from "../../src/core/ports";
+import { LoadedSkill, SkillMetadata } from "../../src/core/extension-contracts";
+import { SkillSource } from "../../src/core/ports";
 import { ProviderRegistry } from "../../src/features/providers/provider-registry";
 import { AgentRuntime } from "../../src/features/runs/agent-runtime";
 import { SkillCatalog } from "../../src/features/skills/skill-catalog";
@@ -22,12 +23,6 @@ class FakeSkillSource implements SkillSource {
     this.bodyReads += 1;
     return { ...this.metadata, body: "DEMO_SKILL_PROOF: LOADED" };
   }
-}
-
-class MemoryExtensionStore implements ExtensionPersistence {
-  value: PersistedExtensionMetadata = { enabledSkillsBySession: {} };
-  async loadExtensionMetadata() { return structuredClone(this.value); }
-  async saveExtensionMetadata(metadata: PersistedExtensionMetadata) { this.value = structuredClone(metadata); }
 }
 
 test("Skill metadata loads at discovery and full body loads only for an enabled run", async () => {

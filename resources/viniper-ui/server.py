@@ -1,5 +1,4 @@
 import asyncio
-import base64
 import copy
 import difflib
 import httpx
@@ -18,28 +17,40 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
+from functools import cache, partial
+
+from direct_turns import DirectTurns
+from attachment_store import AttachmentStore, AttachmentTooLarge, InvalidAttachment, format_bytes, safe_attachment_filename
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from atomic_file import write_json
+from session_snapshot_store import SessionSnapshotStore
+from native_session_removal import RemovalRefused, commit_native_removal, finish_native_removals
+from legacy_harness_history import import_history
+from session_views import context_revision, session_runtime_state, session_sort_key, session_view
+from live_assistant_transcript import finalize_transcript_segments, finish_unanswered_turn
 from local_request_guard import LocalRequestGuard
+from diagnostic_report import LocalDiagnosticReport
 
 from context_lifecycle import ContextLifecycle
 from context_usage import ContextUsageLedger
 from daily_usage import DailyUsageLedger
-from model_catalog import OFFICIAL_DEEPSEEK_ENDPOINTS, DEFAULT_DEEPSEEK_MODEL, PROVIDER_MODEL_ALIASES, capacity_provider_id, deepseek_model_options, migrate_official_deepseek_provider
-from agent_instructions import AgentInstructionsStore
-from goal_service import GoalService
+from model_catalog import ServiceModelConflict, reconcile_service_models, registered_service_models, OFFICIAL_DEEPSEEK_ENDPOINTS, DEFAULT_DEEPSEEK_MODEL, PROVIDER_MODEL_ALIASES, capacity_provider_id, deepseek_model_options, migrate_official_deepseek_provider
+from agent_instructions import AgentInstructionsStore, InstructionConflict
+from goal_service import CONTINUE as GOAL_CONTINUE_MARKER, DONE as GOAL_DONE_MARKER, GoalCatalogError, GoalService, load_legacy_goals
 from schedule_host import ScheduleHost
-from agent_queue import AgentQueueStore
-from agent_run_coordinator import AgentRunCoordinator, AgentRunJournal, DurableInteractionStore
+from schedule_admissions import PENDING_STATES, ScheduleAdmissions, ScheduleUnavailable
+from agent_queue import AgentQueueStore, QueueStorageError, stream_queued_conversation
+from agent_run_coordinator import ActiveRunExists, AgentRunCoordinator, AgentRunJournal, DurableInteractionStore, SessionRemovalInProgress
 from native_project_browser import browse_project_files, preview_project_file, ProjectBrowserError
-from skill_sync import localized_skill_fields
-from math_review import inconsistent_equality, verify_structured_math_check
+from skill_sync import SkillCatalogStore, SkillError
 from discussion import addressed, discussion_events, room_members, validate_members
-from local_agent_contract import choose_local_effort, local_agent_contract, local_placeholder_auth, local_model_notice
-from harness_application_port import HarnessApplicationPort
+from local_agent_contract import local_agent_contract, local_placeholder_auth, local_model_notice
+from harness_application_port import HarnessApplicationPort, harness_storage_parent
+from harness_turn_transport import AGENT_COMPLETION_INSTRUCTIONS, HARNESS_RUNTIME_SYSTEM_PREFIX, HarnessTurnTransport, TurnHostHooks
 from update_manager import (
     OFFICIAL_REPOSITORY, OFFICIAL_MANIFEST_URL, UpdateState,
     official_manifest_url, fetch_official_manifest, validate_installer_manifest,
@@ -91,38 +102,23 @@ def read_release_revision() -> int:
 APP_VERSION = read_app_version()
 APP_RELEASE_REVISION = read_release_revision()
 PROFILE_CONFIG = read_profile_config()
-REQUESTED_PROFILE = env_value("VINIPER_UI_PROFILE", "").strip().lower()
-PREVIEW_MODE = REQUESTED_PROFILE == "preview" or (
-    REQUESTED_PROFILE != "stable"
-    and (env_value("VINIPER_UI_PREVIEW", "").strip() == "1" or VERSION_FILE.with_name("PREVIEW").exists())
-)
-STABLE_MODE = REQUESTED_PROFILE == "stable"
+ACTIVE_PROFILE = env_value("VINIPER_UI_PROFILE", "").strip().lower()
+if ACTIVE_PROFILE not in {"stable", "preview", "formal-runtime"}:
+    legacy_preview = env_value("VINIPER_UI_PREVIEW", "").strip() == "1" or VERSION_FILE.with_name("PREVIEW").exists()
+    ACTIVE_PROFILE = "preview" if legacy_preview else "formal-runtime"
+PREVIEW_MODE = ACTIVE_PROFILE == "preview"
+STABLE_MODE = ACTIVE_PROFILE == "stable"
 WORKSTATION_MODE = PREVIEW_MODE or STABLE_MODE
-PREVIEW_PROFILE = PROFILE_CONFIG.get("preview", {})
-if not isinstance(PREVIEW_PROFILE, dict):
-    PREVIEW_PROFILE = {}
-STABLE_PROFILE = PROFILE_CONFIG.get("stable", {})
-if not isinstance(STABLE_PROFILE, dict):
-    STABLE_PROFILE = {}
-ACTIVE_PROFILE_CONFIG = STABLE_PROFILE if STABLE_MODE else PREVIEW_PROFILE if PREVIEW_MODE else {}
+ACTIVE_PROFILE_CONFIG = PROFILE_CONFIG.get(ACTIVE_PROFILE, {}) if WORKSTATION_MODE else {}
+if not isinstance(ACTIVE_PROFILE_CONFIG, dict):
+    ACTIVE_PROFILE_CONFIG = {}
 APP_TITLE = str(ACTIVE_PROFILE_CONFIG.get("product_name") or ("Viniper Preview" if PREVIEW_MODE else "Viniper"))
-ACTIVE_PROFILE = "stable" if STABLE_MODE else "preview" if PREVIEW_MODE else "formal-runtime"
 RELEASE_STAGE = "Stable" if STABLE_MODE else "Preview" if PREVIEW_MODE else "Legacy"
 ASSET_VERSION = env_value("VINIPER_UI_ASSET_VERSION", "").strip() or APP_VERSION
 MODE_VINIPER = "viniper"
 MODE_CLAUDE = "claude"
 SESSION_MODES = {MODE_VINIPER, MODE_CLAUDE}
 LEGACY_SESSION_MODE_MAP = {"chat": MODE_VINIPER, "agent": MODE_CLAUDE}
-CLAUDE_NATIVE_COMMAND_VERSION = "2.1.234"
-CLAUDE_NATIVE_COMMAND_NAMES = (
-    "add-dir", "agents", "background", "branch", "btw", "clear", "color", "compact",
-    "config", "context", "copy", "diff", "doctor", "effort", "exit", "export", "fast",
-    "feedback", "focus", "fork", "goal", "help", "hooks", "ide", "init", "insights",
-    "keybindings", "login", "logout", "mcp", "memory", "mobile", "model", "permissions",
-    "plugin", "powerup", "recap", "release-notes", "reload-plugins", "reload-skills", "rename",
-    "resume", "review", "rewind", "security-review", "skills", "status", "statusline", "tasks",
-    "theme", "ui", "usage", "workflows",
-)
 
 
 def normalize_session_mode(value: Any) -> str:
@@ -159,35 +155,9 @@ VINIPER_PERMISSION_MODE_OPTIONS = [
         "description": "已注册通用工具在产品边界内自动执行，不弹人工批准",
     },
 ]
-CLAUDE_PERMISSION_MODE_OPTIONS = [
-    {
-        "id": "default",
-        "label": "询问权限",
-        "description": "Claude Code CLI 在需要权限时暂停并询问",
-    },
-    {
-        "id": "acceptEdits",
-        "label": "自动接受编辑",
-        "description": "Claude Code CLI 自动允许文件编辑，其他高风险操作仍会询问",
-    },
-    {
-        "id": "plan",
-        "label": "计划模式",
-        "description": "Claude Code CLI 先规划，减少直接执行动作",
-    },
-    {
-        "id": "fullAccess",
-        "label": "完全访问",
-        "description": "Claude Code CLI 使用 bypassPermissions 自动执行工具；AskUserQuestion 仍需回答",
-    },
-]
 VINIPER_PERMISSION_MODE_IDS = {item["id"] for item in VINIPER_PERMISSION_MODE_OPTIONS}
-CLAUDE_PERMISSION_MODE_IDS = {item["id"] for item in CLAUDE_PERMISSION_MODE_OPTIONS}
-# Compatibility union for older persisted settings. New consumers must use
-# permission_ids_for_mode() so engine-owned choices never share a state model.
-PERMISSION_MODE_IDS = VINIPER_PERMISSION_MODE_IDS | CLAUDE_PERMISSION_MODE_IDS | {
-    "manual", "auto", "full", "dontAsk", "bypassPermissions",
-}
+# Archived sessions retain the choices supported by their original engine.
+CLAUDE_PERMISSION_MODE_IDS = {"default", "acceptEdits", "plan", "fullAccess"}
 DEFAULT_PERMISSION_MODE = env_value("VINIPER_UI_PERMISSION_MODE", "ask")
 
 
@@ -222,72 +192,13 @@ def migrate_permission_mode(value: Any, mode: str = MODE_CLAUDE) -> str | None:
         "fullAccess": "fullAccess",
         "bypassPermissions": "fullAccess",
     }.get(raw)
-CLAUDE_REQUIRED_OPTIONS = [
-    "-p",
-    "--output-format",
-    "--include-partial-messages",
-    "--include-hook-events",
-    "--model",
-    "--session-id",
-    "--resume",
-    "--permission-mode",
-    "--allow-dangerously-skip-permissions",
-    "--fallback-model",
-    "--name",
-    "--append-system-prompt",
-    "--add-dir",
-    "--settings",
-    "--mcp-config",
-    "--permission-prompt-tool",
-    "--verbose",
-]
-CLAUDE_REQUIRED_PERMISSION_MODES = [
-    "default",
-    "acceptEdits",
-    "plan",
-    "auto",
-    "bypassPermissions",
-    "dontAsk",
-]
-RUN_TIMEOUT_SECONDS = int(env_value("VINIPER_UI_RUN_TIMEOUT", "0"))
-HEARTBEAT_INTERVAL_SECONDS = int(env_value("VINIPER_UI_HEARTBEAT_INTERVAL", "15"))
-NO_OUTPUT_TIMEOUT_SECONDS = int(env_value("VINIPER_UI_NO_OUTPUT_TIMEOUT", str(40 * 60)))
-CLI_INTERACTION_ACK_TIMEOUT_SECONDS = float(env_value("VINIPER_UI_CLI_ACK_TIMEOUT", "30"))
-CLI_ACK_TIMEOUT_FAILURE_MESSAGE = "用户已允许，但 CLI 未确认；请求未执行或状态未知。"
-HOST_HOOK_COMPATIBILITY_GRACE_SECONDS = float(env_value("VINIPER_UI_HOOK_COMPAT_GRACE", "0.35"))
-MODEL_IDLE_TIMEOUT_SECONDS = int(env_value("VINIPER_UI_MODEL_IDLE_TIMEOUT", "180"))
-MODEL_STALL_RECOVERY_ATTEMPTS = int(env_value("VINIPER_UI_MODEL_STALL_RECOVERY_ATTEMPTS", "0"))
-GUI_COMMAND_TIMEOUT_SECONDS = int(env_value("VINIPER_UI_GUI_COMMAND_TIMEOUT", "0"))
-ACTION_TASK_IDLE_TIMEOUT_SECONDS = int(env_value("VINIPER_UI_ACTION_IDLE_TIMEOUT", "0"))
-SAFETY_GUARDS_ENABLED = env_value("VINIPER_UI_SAFETY_GUARDS", "0") == "1"
-TOOL_RESULT_DISPLAY_LIMIT = int(env_value("VINIPER_UI_TOOL_RESULT_LIMIT", "8000"))
-STREAM_READ_CHUNK_SIZE = max(
-    4096,
-    int(env_value("VINIPER_UI_STREAM_READ_CHUNK_SIZE", str(64 * 1024))),
-)
+
+
 MAX_ATTACHMENT_BYTES = int(env_value("VINIPER_UI_MAX_ATTACHMENT_BYTES", str(50 * 1024 * 1024)))
 MAX_ATTACHMENT_TOTAL_BYTES = int(env_value("VINIPER_UI_MAX_ATTACHMENT_TOTAL_BYTES", str(100 * 1024 * 1024)))
-MAX_RENDER_IMAGE_BYTES = int(env_value("VINIPER_UI_MAX_RENDER_IMAGE_BYTES", str(10 * 1024 * 1024)))
-SUPPORTED_RENDER_IMAGE_MIME_TYPES = {
-    "image/png",
-    "image/jpeg",
-    "image/gif",
-    "image/webp",
-}
-IMAGE_SUFFIX_MIME_TYPES = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".gif": "image/gif",
-    ".webp": "image/webp",
-}
-UPDATE_SOURCE_FILE = VERSION_FILE.with_name("update_source.json")
-UPDATE_MANIFEST_URL_ENV = env_value("VINIPER_UI_UPDATE_MANIFEST_URL", "").strip()
-UPDATE_REPOSITORY_ENV = env_value("VINIPER_UI_UPDATE_REPO", "").strip()
 UPDATE_HTTP_TIMEOUT_SECONDS = int(env_value("VINIPER_UI_UPDATE_TIMEOUT", "45"))
 UPDATE_DOWNLOAD_RETRIES = int(env_value("VINIPER_UI_UPDATE_RETRIES", "5"))
 UPDATE_DOWNLOAD_CHUNK_SIZE = max(64 * 1024, int(env_value("VINIPER_UI_UPDATE_CHUNK_SIZE", str(1024 * 1024))))
-DEFAULT_CONTEXT_LIMIT = 128000
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com/anthropic"
 LEGACY_DEEPSEEK_BASE_URLS = {
     "http://127.0.0.1:57322",
@@ -395,20 +306,6 @@ MODEL_SERVICES = model_service_catalog()
 
 BASE_DIR = APP_DIR.parent
 STATIC_DIR = APP_DIR / "static"
-PROJECT_SKILLS_DIR = BASE_DIR / ".claude" / "skills"
-VINIPER_SKILL_SOURCE_ROOTS = [
-    APP_DIR / "harness-runtime" / "skills",
-    APP_DIR / ".agents" / "skills",
-    BASE_DIR / ".agents" / "skills",
-    Path.home() / ".codex" / "skills",
-    Path.home() / ".agents" / "skills",
-]
-CLAUDE_SKILL_SOURCE_ROOTS = [
-    Path.home() / ".claude" / "skills",
-    PROJECT_SKILLS_DIR,
-    APP_DIR / ".claude" / "skills",
-]
-PROJECT_SKILLS_DIRS = VINIPER_SKILL_SOURCE_ROOTS
 SKILL_SOURCE_ROOTS = [
     ("built-in", APP_DIR / "harness-runtime" / "skills"),
     ("project-app-agents", APP_DIR / ".agents" / "skills"),
@@ -416,13 +313,6 @@ SKILL_SOURCE_ROOTS = [
     ("global-codex", Path.home() / ".codex" / "skills"),
     ("global-agents", Path.home() / ".agents" / "skills"),
 ]
-CLAUDE_SKILL_ROOTS = [
-    ("global-claude", Path.home() / ".claude" / "skills"),
-    ("project-claude", PROJECT_SKILLS_DIR),
-    ("project-app-claude", APP_DIR / ".claude" / "skills"),
-]
-GOAL_SKILL_COMMAND = "dbs-goal"
-USER_CLAUDE_SETTINGS = Path.home() / ".claude" / "settings.json"
 LEGACY_DATA_DIR = APP_DIR / "data"
 
 
@@ -484,60 +374,88 @@ def default_data_dir() -> Path:
 
 
 DATA_DIR = default_data_dir()
+HARNESS_STORAGE_PARENT = harness_storage_parent(DATA_DIR, LEGACY_DATA_DIR)
 ATTACHMENTS_DIR = DATA_DIR / "attachments"
+attachment_store = AttachmentStore(ATTACHMENTS_DIR, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_TOTAL_BYTES)
 SESSIONS_FILE = DATA_DIR / "sessions.json"
 AGENT_QUEUE_FILE = DATA_DIR / "runtime" / "agent-queue.json"
-AGENT_RUN_JOURNAL_FILE = DATA_DIR / "runtime" / "agent-runs.json"
-INTERACTION_STATE_FILE = DATA_DIR / "runtime" / "interaction-state.json"
 GOALS_FILE = DATA_DIR / "goals.json"
 SETTINGS_FILE = DATA_DIR / "settings.json"
-KNOWN_WORK_DIRS = [
-    BASE_DIR,
-] if os.name == "nt" else []
-
-# These are the two retired Harness work roots whose sessions were migrated
-# into the current Harness SQLite domain.  They are deliberately matched as
-# exact normalized paths so current Workstation sessions (including a
-# Workstation install path) are never projected as legacy records.
-LEGACY_HARNESS_WORKDIRS = {
-    os.path.normcase(os.path.normpath(r"D:\Agent")),
-    os.path.normcase(os.path.normpath(r"C:\Users\13968\AppData\Local\Programs\Viniper Harness Preview")),
-}
-SESSION_PROJECTION_VERSION = "legacy-final-cleanup-r3"
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    try:
-        await asyncio.wait_for(project_harness_sessions(), timeout=20.0)
-    except Exception:
-        pass
-    schedule_host().start()
-    yield
-    if _schedule_host is not None:
-        await _schedule_host.shutdown()
-    if _goal_service is not None:
-        await _goal_service.shutdown()
-    if _agent_run_coordinator is not None:
-        await _agent_run_coordinator.shutdown()
-    await VINIPER_TRANSPORT.application_port.shutdown()
+    async with AsyncExitStack() as shutdown:
+        shutdown.callback(session_store.flush)
+        shutdown.callback(flush_usage_ledgers)
+        shutdown.push_async_callback(VINIPER_TRANSPORT.application_port.shutdown)
+        try:
+            recover_interrupted_sessions()
+            try:
+                await recover_session_removals()
+            except OSError as exc:
+                print(f"会话清理将在下次打开时重试：{exc}", file=sys.stderr)
+            try:
+                await asyncio.wait_for(project_harness_sessions(), timeout=20.0)
+            except Exception as exc:
+                reason = "等待超时" if isinstance(exc, TimeoutError) else "读取或保存失败"
+                print(f"旧版会话同步未完成（{reason}），将在下次启动重试。", file=sys.stderr)
+            try:
+                if attachment_store.goals.has_pending():
+                    await goal_service().initialize()
+            except (OSError, RuntimeError):
+                print("目标附件尚待核对，将在下次访问时重试。", file=sys.stderr)
+            try:
+                if attachment_store.queue.has_pending():
+                    agent_queue_store()
+            except OSError:
+                print("队列附件尚待核对，将在下次访问时重试。", file=sys.stderr)
+            try:
+                direct_turns.recover()
+            except OSError:
+                print("会话附件尚待核对，将在下次访问时重试。", file=sys.stderr)
+            schedule_host().start()
+            yield
+        finally:
+            # Services are lazy. Capture the live ones at exit, and stop
+            # producers before closing their port and publishing the snapshot.
+            for service in (_agent_run_coordinator, _goal_service, _schedule_host):
+                if service is not None:
+                    shutdown.push_async_callback(service.shutdown)
 
 
 app = FastAPI(title=APP_TITLE, lifespan=lifespan)
+
+@app.exception_handler(ActiveRunExists)
+@app.exception_handler(SessionRemovalInProgress)
+async def session_busy(_request: Request, exc: RuntimeError):
+    return JSONResponse({"detail": str(exc)}, status_code=409)
+
+
+@app.exception_handler(ScheduleUnavailable)
+@app.exception_handler(QueueStorageError)
+@app.exception_handler(GoalCatalogError)
+async def unavailable_catalogue(_request: Request, exc: RuntimeError):
+    return JSONResponse({"detail": str(exc)}, status_code=503)
+
+
+@app.exception_handler(InvalidAttachment)
+async def invalid_attachment(_request: Request, exc: InvalidAttachment):
+    return JSONResponse({"detail": str(exc)}, status_code=413 if isinstance(exc, AttachmentTooLarge) else 400)
+
 app.add_middleware(LocalRequestGuard, port=int(env_value("VINIPER_UI_PORT", "17373")))
 sessions: dict[str, dict[str, Any]] = {}
-goals: dict[str, dict[str, Any]] = {}
-_skills_cache: dict[str, dict[str, Any]] = {
-    MODE_VINIPER: {"time": 0.0, "items": []},
-    MODE_CLAUDE: {"time": 0.0, "items": []},
-}
+skill_catalog = SkillCatalogStore(
+    app_dir=APP_DIR,
+    base_dir=BASE_DIR,
+    data_dir=DATA_DIR,
+    source_roots=SKILL_SOURCE_ROOTS,
+    normalize_mode=lambda value: normalize_provider_mode(value),
+)
 _session_locks: dict[str, asyncio.Lock] = {}
 _active_runs: dict[str, dict[str, Any]] = {}
 _viniper_tasks: dict[str, asyncio.Task] = {}
 _goal_tasks: dict[str, asyncio.Task] = {}
 _context_lifecycle: ContextLifecycle | None = None
-_runtime_probe_updated_at = 0.0
-_runtime_probe_payload: dict[str, Any] | None = None
-RUNTIME_PROBE_STALE_SECONDS = 60.0
 STATUS_BASE_CACHE_SECONDS = 2.0
 _status_base_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _agent_instructions_stores: dict[str, AgentInstructionsStore] = {}
@@ -558,7 +476,7 @@ def now_ts() -> float:
 def agent_run_coordinator() -> AgentRunCoordinator:
     global _agent_run_coordinator
     if _agent_run_coordinator is None:
-        _agent_run_coordinator = AgentRunCoordinator(decode=sse_payloads)
+        _agent_run_coordinator = AgentRunCoordinator()
     return _agent_run_coordinator
 
 
@@ -607,37 +525,45 @@ def context_usage_ledger() -> ContextUsageLedger:
     return _context_usage_ledger
 
 
-def context_usage_payload(session_id: str, model: str = "") -> dict[str, Any]:
-    mode = normalize_session_mode(sessions.get(str(session_id), {}).get("mode")) if str(session_id) in sessions else MODE_CLAUDE
-    selected_model = allowed_model(model or sessions.get(str(session_id), {}).get("model"), mode)
+def context_capacity(model, mode):
+    selected_model = allowed_model(model, mode)
     provider = connection_for_model(load_app_settings(), mode, selected_model)
-    capacity = model_capacity_metadata(selected_model, provider_id=capacity_provider_id(provider), mode=mode)
     local = local_agent_contract(str(provider.get("base_url") or ""), selected_model) if mode == MODE_VINIPER else None
     if local:
-        capacity = {"status": "verified", "source": "本机模型部署配置", "source_url": "", "max_output_tokens": local["output_tokens"]}
-    payload = context_usage_ledger().get(
-        session_id,
-        model=selected_model,
-        context_limit=context_limit_for_model(selected_model, mode=mode, provider_id=provider.get("id")),
-    ).as_dict()
-    payload["mode"] = mode
-    payload["provider"] = str(provider.get("id") or "")
-    payload["capacity_status"] = capacity["status"]
-    payload["capacity_source"] = capacity["source"]
-    payload["capacity_source_url"] = capacity["source_url"]
-    payload["max_output_tokens"] = capacity["max_output_tokens"]
-    payload["effective_auto_compact_threshold"] = local["compact_at_tokens"] / local["context_tokens"] if local else effective_auto_compact_threshold()
-    if local:
-        payload["usage_label"] = "本机输入计数"
-    return payload
+        capacity = {"context_window": local["context_tokens"], "status": "verified", "source": "本机模型部署配置",
+                    "source_url": "", "max_output_tokens": local["output_tokens"]}
+    else:
+        capacity = model_capacity_metadata(selected_model, provider_id=capacity_provider_id(provider), mode=mode)
+    return {"mode": mode, "model": selected_model, "context_limit": capacity["context_window"],
+            "provider": str(provider.get("id") or ""), "capacity_status": capacity["status"],
+            "capacity_source": capacity["source"], "capacity_source_url": capacity["source_url"],
+            "max_output_tokens": capacity["max_output_tokens"],
+            **({"usage_label": "本机输入计数"} if local else {}),
+            "effective_auto_compact_threshold": local["compact_at_tokens"] / local["context_tokens"] if local else effective_auto_compact_threshold()}
 
 
-def record_local_context_budget(session_id: str, event: dict[str, Any], model: str) -> dict[str, Any]:
-    context_usage_ledger().update_from_event(session_id,
-        {"context_window": {"current_usage": {"input_tokens": int(event.get("input_tokens") or 0)},
-                            "context_window_size": int(event.get("context_tokens") or 0)}},
-        model=model, fallback_limit=int(event.get("context_tokens") or 0))
-    return context_usage_payload(session_id, model)
+def measured_context_payload(reading):
+    return {**reading, "mode": MODE_VINIPER, "capacity_status": "verified",
+            "capacity_source": "本轮模型请求", "capacity_source_url": "", "usage_label": "本机输入计数"}
+
+
+def context_usage_payload(session_id: str, model: str = "", *, capacity=None) -> dict[str, Any]:
+    session = sessions.get(str(session_id), {})
+    ledger = context_usage_ledger()
+    if session.get("discussion") and not model:
+        last_member = ledger.describe(session_id)
+        if last_member["source"] == "real" and last_member.get("provider"):
+            return measured_context_payload(last_member)
+    if capacity is None:
+        mode = normalize_session_mode(session.get("mode")) if session else MODE_CLAUDE
+        capacity = context_capacity(model or session.get("model"), mode)
+    reading = ledger.describe(session_id, model=capacity["model"], context_limit=capacity["context_limit"],
+                              provider=capacity["provider"])
+    # The picker describes the selected deployment, including any settings changed since the run.
+    result = {**reading, **capacity}
+    if reading["source"] != "real":
+        result.pop("usage_label", None)
+    return result
 
 
 def daily_usage_ledger() -> DailyUsageLedger:
@@ -646,11 +572,20 @@ def daily_usage_ledger() -> DailyUsageLedger:
         _daily_usage_ledger = DailyUsageLedger(DATA_DIR / "runtime" / "daily-usage.json")
     return _daily_usage_ledger
 
+def flush_usage_ledgers():
+    for ledger in (_context_usage_ledger, _daily_usage_ledger):
+        if ledger is not None:
+            ledger.flush()
+
+
 
 def agent_queue_store() -> AgentQueueStore:
     global _agent_queue_store
     if _agent_queue_store is None:
-        _agent_queue_store = AgentQueueStore(AGENT_QUEUE_FILE)
+        def delivered_ids(sid):
+            return {m["queue_item_id"] for m in sessions.get(sid, {}).get("messages", [])
+                    if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("queue_item_id"), str)}
+        _agent_queue_store = AgentQueueStore(AGENT_QUEUE_FILE, delivered_ids=delivered_ids, staging=attachment_store.queue)
     return _agent_queue_store
 
 
@@ -666,23 +601,16 @@ def session_lock(session_id: str) -> asyncio.Lock:
     return lock
 
 
-def new_claude_session_id(value: Any = None) -> str:
-    try:
-        return str(uuid.UUID(str(value)))
-    except Exception:
-        return str(uuid.uuid4())
-
-
 def normalize_session(session_id: str, raw: dict[str, Any]) -> dict[str, Any]:
     last_run_status = str(raw.get("last_run_status") or "")
     if last_run_status not in {"running", "completed", "failed", "cancelled"}:
         last_run_status = ""
     mode = normalize_loaded_session_mode(raw.get("mode"))
-    runtime_settings = load_app_settings().get("runtime", {})
-    mode_defaults = runtime_settings.get("permission_mode_by_mode") if isinstance(runtime_settings.get("permission_mode_by_mode"), dict) else {}
     stored_permission_mode = migrate_permission_mode(raw.get("permission_mode"), mode)
     if stored_permission_mode not in permission_ids_for_mode(mode):
-        stored_permission_mode = migrate_permission_mode(mode_defaults.get(mode), mode) or allowed_permission_mode(None, mode)
+        defaults = load_app_settings().get("runtime", {}).get("permission_mode_by_mode")
+        fallback = defaults.get(mode) if isinstance(defaults, dict) else None
+        stored_permission_mode = migrate_permission_mode(fallback, mode) or allowed_permission_mode(None, mode)
     normalized = {
         "id": str(raw.get("id") or session_id),
         "mode": mode,
@@ -690,34 +618,25 @@ def normalize_session(session_id: str, raw: dict[str, Any]) -> dict[str, Any]:
         "created": float(raw.get("created") or now_ts()),
         "updated": float(raw.get("updated") or raw.get("created") or now_ts()),
         "name": str(raw.get("name") or ""),
-        "workdir": str(raw.get("workdir") or default_session_workdir()),
+        "workdir": "" if raw.get("workdir") == "" else str(raw.get("workdir") or default_session_workdir()),
         "pinned": bool(raw.get("pinned")),
         "unread": bool(raw.get("unread")),
         "last_run_status": last_run_status,
-        # Viniper never resumes a Claude Code run. Preserve its stored value
-        # exactly during startup migration instead of manufacturing a Claude
-        # session identifier for an empty legacy field.
-        "claude_session_id": (
-            new_claude_session_id(raw.get("claude_session_id"))
-            if mode == MODE_CLAUDE
-            else str(raw.get("claude_session_id") or "")
-        ),
+        "permission_mode": stored_permission_mode,
+        "claude_session_id": str(raw.get("claude_session_id") or ""),
         "claude_initialized": bool(raw.get("claude_initialized")),
         "summary": str(raw.get("summary") or ""),
     }
-    # Canonical sessions always retain an explicit permission mode. Legacy
-    # records are normalized at load and persisted by the startup migration.
-    if mode in SESSION_MODES or "permission_mode" in raw:
-        normalized["permission_mode"] = stored_permission_mode
     # These user-owned collections may be present in older/newer compatible
     # session records. Normalization must not discard them during startup.
-    for key in ("discussion", "members", "reasoning", "local_reasoning_preference", "task_mode", "selected_skills", "queue", "attachments", "plan", "claude_agents", "native_capabilities", "native_runtime", "native_terminal_sync", "model"):
+    for key in ("schedule_submissions", "discussion", "members", "reasoning", "local_reasoning_preference", "task_mode", "selected_skills", "queue", "attachments", "plan", "claude_agents", "native_capabilities", "native_runtime", "native_terminal_sync", "model"):
         if key in raw:
             normalized[key] = raw[key]
     for key in (
         "source",
         "source_session_id",
         "source_updated_at",
+        "source_defaults",
         "imported_at",
         "migration_version",
     ):
@@ -726,242 +645,12 @@ def normalize_session(session_id: str, raw: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
-def session_sort_key(item: tuple[str, dict[str, Any]]) -> tuple[int, float, float, str]:
-    """Return the deterministic order for the session list."""
-    session_id, session = item
-    return (
-        0 if bool(session.get("pinned")) else 1,
-        -float(session.get("updated", session.get("created", 0)) or 0),
-        float(session.get("created", 0) or 0),
-        str(session_id),
-    )
-
-
-_sessions_corrupt_lock = False
-_sessions_corrupt_backed_up = False
-
-
-def _parse_normalized_sessions(text: str) -> dict[str, dict[str, Any]] | None:
-    try:
-        raw = json.loads(text)
-    except Exception:
-        return None
-    if not isinstance(raw, dict):
-        return None
-    loaded: dict[str, dict[str, Any]] = {}
-    for session_id, session in raw.items():
-        if isinstance(session, dict):
-            loaded[str(session_id)] = normalize_session(str(session_id), session)
-    return loaded
-
-
-def load_sessions_from_disk() -> dict[str, dict[str, Any]]:
-    global _sessions_corrupt_lock, _sessions_corrupt_backed_up
-    if not SESSIONS_FILE.exists():
-        _sessions_corrupt_lock = False
-        _sessions_corrupt_backed_up = False
-        return {}
-    try:
-        raw_text = SESSIONS_FILE.read_text(encoding="utf-8")
-    except Exception:
-        raw_text = ""
-    loaded = _parse_normalized_sessions(raw_text) if raw_text.strip() else None
-    if loaded is not None:
-        _sessions_corrupt_lock = False
-        _sessions_corrupt_backed_up = False
-        return loaded
-
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    backup_target = SESSIONS_FILE.with_name(f"sessions.corrupt-{int(time.time() * 1000)}.json")
-    backed_up = False
-    try:
-        if not backup_target.exists():
-            shutil.copy2(SESSIONS_FILE, backup_target)
-        backed_up = backup_target.exists()
-    except OSError:
-        backed_up = False
-
-    bak_path = SESSIONS_FILE.with_suffix(".json.bak")
-    if bak_path.exists():
-        try:
-            recovered = _parse_normalized_sessions(bak_path.read_text(encoding="utf-8"))
-        except Exception:
-            recovered = None
-        if recovered is not None:
-            _sessions_corrupt_lock = False
-            _sessions_corrupt_backed_up = backed_up
-            print(f"  Warning: sessions.json corrupted (backed up to {backup_target.name}); restored {len(recovered)} sessions from sessions.json.bak.", file=sys.stderr)
-            return recovered
-
-    _sessions_corrupt_lock = True
-    _sessions_corrupt_backed_up = backed_up
-    print(f"  Warning: sessions.json failed to parse; refusing to overwrite original file (backup={backed_up}).", file=sys.stderr)
-    return {}
-
-
-_sessions_write_lock = threading.Lock()
-_sessions_debounce_timer: threading.Timer | None = None
-
-
-def _write_sessions_serialized(serialized: str) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp_path = SESSIONS_FILE.with_name(f".sessions.{os.getpid()}.{uuid.uuid4().hex[:8]}.json.tmp")
-    try:
-        with tmp_path.open("w", encoding="utf-8") as handle:
-            handle.write(serialized)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if SESSIONS_FILE.exists():
-            try:
-                if SESSIONS_FILE.stat().st_size > 2:
-                    shutil.copy2(SESSIONS_FILE, SESSIONS_FILE.with_suffix(".json.bak"))
-            except OSError:
-                pass
-        os.replace(tmp_path, SESSIONS_FILE)
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+session_store = SessionSnapshotStore(SESSIONS_FILE, normalize_session)
+direct_turns = DirectTurns(sessions, session_store, attachment_store.runs)
 
 
 def save_sessions_to_disk(immediate: bool = True) -> None:
-    global _sessions_corrupt_lock, _sessions_debounce_timer
-    if _sessions_corrupt_lock:
-        if not sessions or not _sessions_corrupt_backed_up:
-            return
-        _sessions_corrupt_lock = False
-    if not immediate:
-        serialized = json.dumps(sessions, ensure_ascii=False, indent=2)
-
-        def _flush_bg(payload: str) -> None:
-            global _sessions_debounce_timer
-            with _sessions_write_lock:
-                _sessions_debounce_timer = None
-                _write_sessions_serialized(payload)
-
-        with _sessions_write_lock:
-            if _sessions_debounce_timer is not None:
-                _sessions_debounce_timer.cancel()
-            timer = threading.Timer(0.25, _flush_bg, args=(serialized,))
-            timer.daemon = True
-            _sessions_debounce_timer = timer
-            timer.start()
-        return
-
-    serialized = json.dumps(sessions, ensure_ascii=False, indent=2)
-    with _sessions_write_lock:
-        if _sessions_debounce_timer is not None:
-            _sessions_debounce_timer.cancel()
-            _sessions_debounce_timer = None
-        _write_sessions_serialized(serialized)
-
-
-def _source_epoch_seconds(value: Any, fallback: float | None = None) -> float:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return float(fallback if fallback is not None else now_ts())
-    # Harness Runtime stores epoch milliseconds; the shell stores seconds.
-    if number > 100_000_000_000:
-        number /= 1000.0
-    return number if number > 0 else float(fallback if fallback is not None else now_ts())
-
-
-def _legacy_workdir(value: Any) -> bool:
-    normalized = os.path.normcase(os.path.normpath(str(value or "").strip()))
-    return normalized in LEGACY_HARNESS_WORKDIRS
-
-
-def _projected_permission_mode(value: Any) -> str:
-    mode = str(value or "").strip()
-    if mode in {"auto", "acceptEdits"}:
-        return "acceptEdits"
-    if mode == "plan":
-        return "plan"
-    return "default"
-
-
-def _projected_message(source_session_id: str, index: int, raw: Any) -> dict[str, Any] | None:
-    if not isinstance(raw, dict):
-        return None
-    role = str(raw.get("role") or "").strip().lower()
-    if role not in {"user", "assistant", "system"}:
-        return None
-    content = raw.get("content") if isinstance(raw.get("content"), str) else raw.get("text")
-    if not isinstance(content, str):
-        return None
-    source_message_id = str(raw.get("id") or f"message-{index}")
-    message: dict[str, Any] = {
-        "id": f"legacy-{source_session_id}-{source_message_id}",
-        "role": role,
-        "content": content,
-        "created": _source_epoch_seconds(raw.get("createdAt")),
-        "status": str(raw.get("status") or "completed"),
-        "source": "harness-runtime",
-        "source_message_id": source_message_id,
-    }
-    for key in ("attachments", "fileReferences"):
-        values = raw.get(key)
-        if not isinstance(values, list):
-            continue
-        safe_values: list[dict[str, Any]] = []
-        for item in values:
-            if not isinstance(item, dict):
-                continue
-            safe_item = {
-                "id": str(item.get("id") or ""),
-                "name": str(item.get("name") or item.get("fileName") or ""),
-                "path": str(item.get("path") or item.get("relativePath") or ""),
-                "mime": str(item.get("mime") or item.get("mimeType") or ""),
-                "size": int(item.get("size") or 0),
-            }
-            if any(safe_item[key] for key in ("id", "name", "path")):
-                safe_values.append(safe_item)
-        if safe_values:
-            message[key] = safe_values
-    return message
-
-
-def _projected_shell_session(source: dict[str, Any]) -> dict[str, Any] | None:
-    source_id = str(source.get("id") or "").strip()
-    workdir = str(source.get("workingDirectory") or "").strip()
-    if not source_id or not _legacy_workdir(workdir):
-        return None
-    if str(source.get("engineId") or "").strip().lower() != "viniper":
-        return None
-    source_messages = source.get("messages") if isinstance(source.get("messages"), list) else []
-    messages = [
-        projected
-        for index, raw in enumerate(source_messages)
-        if (projected := _projected_message(source_id, index, raw)) is not None
-    ]
-    created = _source_epoch_seconds(source.get("createdAt"))
-    updated = _source_epoch_seconds(source.get("updatedAt"), created)
-    source_status = str(source.get("status") or "idle")
-    last_run_status = source_status if source_status in {"running", "completed", "failed", "cancelled"} else ""
-    return {
-        "id": f"legacy-harness-{source_id}",
-        "mode": MODE_VINIPER,
-        "messages": messages,
-        "created": created,
-        "updated": updated,
-        "name": str(source.get("title") or "Viniper Harness 会话"),
-        "workdir": workdir,
-        "pinned": bool(source.get("pinned")),
-        "unread": bool(source.get("unread")),
-        "last_run_status": last_run_status,
-        "claude_session_id": "",
-        "claude_initialized": False,
-        "summary": "",
-        "permission_mode": _projected_permission_mode(source.get("permissionMode")),
-        "source": "harness-runtime",
-        "source_session_id": source_id,
-        "source_updated_at": updated,
-        "imported_at": now_ts(),
-        "migration_version": SESSION_PROJECTION_VERSION,
-    }
+    session_store.save(sessions, immediate=immediate)
 
 
 async def project_harness_sessions() -> dict[str, Any]:
@@ -972,122 +661,14 @@ async def project_harness_sessions() -> dict[str, Any]:
     """
     port = VINIPER_TRANSPORT.application_port
     if hasattr(port, "session_snapshot"):
-        payload = await port.session_snapshot()
-    else:
-        payload = await port.control("sessions.snapshot")
-    source_sessions = payload.get("sessions") if isinstance(payload, dict) else []
-    if not isinstance(source_sessions, list):
-        return {"source_count": 0, "imported_count": 0, "updated_count": 0, "message_count": 0, "changed": False}
-
-    imported = 0
-    updated = 0
-    message_count = 0
-    for source in source_sessions:
-        projected = _projected_shell_session(source)
-        if projected is None:
-            continue
-        source_id = str(projected["source_session_id"])
-        existing_id = next(
-            (sid for sid, item in sessions.items() if str(item.get("source_session_id") or "") == source_id),
-            projected["id"],
-        )
-        existing = sessions.get(existing_id)
-        if existing is None:
-            sessions[existing_id] = projected
-            imported += 1
-            message_count += len(projected["messages"])
-            continue
-        old_updated = _source_epoch_seconds(existing.get("source_updated_at"), 0)
-        if old_updated >= float(projected["source_updated_at"]):
-            continue
-        projected["id"] = existing_id
-        sessions[existing_id] = projected
-        updated += 1
-        message_count += len(projected["messages"])
-    changed = bool(imported or updated)
-    if changed:
-        save_sessions_to_disk()
-    return {
-        "source_count": len(source_sessions),
-        "imported_count": imported,
-        "updated_count": updated,
-        "message_count": message_count,
-        "changed": changed,
-    }
-
-
-GOAL_STATUSES = {"running", "paused", "waiting", "completed", "failed"}
-GOAL_DEFAULT_MAX_TURNS = 12
-GOAL_MAX_TURNS_LIMIT = 100
-GOAL_DONE_MARKER = "[VINIPER_GOAL_DONE]"
-GOAL_CONTINUE_MARKER = "[VINIPER_GOAL_CONTINUE]"
-GOAL_BETWEEN_TURN_DELAY_SECONDS = 2.5
-
-
-def normalize_goal(goal_id: str, raw: dict[str, Any]) -> dict[str, Any]:
-    status = str(raw.get("status") or "paused")
-    if status not in GOAL_STATUSES:
-        status = "paused"
-    max_turns = int(raw.get("max_turns") or GOAL_DEFAULT_MAX_TURNS)
-    max_turns = min(GOAL_MAX_TURNS_LIMIT, max(1, max_turns))
-    return {
-        "id": str(raw.get("id") or goal_id),
-        "session_id": str(raw.get("session_id") or ""),
-        "title": str(raw.get("title") or "目标任务"),
-        "prompt": str(raw.get("prompt") or ""),
-        "status": status,
-        "model": allowed_model(str(raw.get("model") or ""), MODE_VINIPER),
-        "permission_mode": allowed_permission_mode(str(raw.get("permission_mode") or ""), MODE_VINIPER),
-        "turn_count": max(0, int(raw.get("turn_count") or 0)),
-        "max_turns": max_turns,
-        "created": float(raw.get("created") or now_ts()),
-        "updated": float(raw.get("updated") or raw.get("created") or now_ts()),
-        "last_run": float(raw.get("last_run") or 0),
-        "last_output": str(raw.get("last_output") or ""),
-        "last_error": str(raw.get("last_error") or ""),
-        "current_step": str(raw.get("current_step") or ""),
-    }
-
-
-def session_runtime_state(session_id, session=None):
-    snapshot = coordinated_run_snapshot(session_id)
-    if snapshot and snapshot.get("active"):
-        return "waiting_input" if snapshot.get("pending_interaction") else "running"
-    if session and session.get("last_run_status") == "failed": return "failed"
-    return "completed_unread" if session and session.get("unread") else "idle"
+        return await import_history(port.session_snapshot, sessions, session_store)
+    return await import_history(lambda **query: port.control("sessions.snapshot", **query), sessions, session_store)
 
 
 def coordinated_run_snapshot(session_id: str) -> dict[str, Any] | None:
     if _agent_run_coordinator is None:
         return None
     return _agent_run_coordinator.snapshot(str(session_id))
-
-
-def pending_interaction_for_session(session_id):
-    snapshot = coordinated_run_snapshot(session_id)
-    return copy.deepcopy(snapshot.get("pending_interaction")) if snapshot and snapshot.get("active") else None
-
-
-def load_goals_from_disk() -> dict[str, dict[str, Any]]:
-    if not GOALS_FILE.exists():
-        return {}
-    try:
-        raw = json.loads(GOALS_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-    if not isinstance(raw, dict):
-        return {}
-
-    loaded: dict[str, dict[str, Any]] = {}
-    for goal_id, goal in raw.items():
-        if not isinstance(goal, dict):
-            continue
-        normalized = normalize_goal(str(goal_id), goal)
-        if normalized["status"] == "running":
-            normalized["status"] = "paused"
-            normalized["last_error"] = f"{APP_TITLE} restarted while this goal was running."
-        loaded[str(goal_id)] = normalized
-    return loaded
 
 
 def default_settings() -> dict[str, Any]:
@@ -1323,9 +904,7 @@ def normalize_settings(raw: dict[str, Any] | None = None) -> dict[str, Any]:
         for mode in PROVIDER_MODE_IDS
     }
     settings["provider"] = copy.deepcopy(settings["providers"][MODE_VINIPER])
-    registered = raw_settings.get("service_models")
-    settings["service_models"] = {key: list(dict.fromkeys(m for m in value if isinstance(m, str) and re.fullmatch(r"[^\s:]{1,180}", m)))
-                                  for key, value in registered.items() if key in MODEL_SERVICES and isinstance(value, list)} if isinstance(registered, dict) else {}
+    settings["service_models"] = registered_service_models(raw_settings.get("service_models"), MODEL_SERVICES)
     appearance = settings["appearance"]
     if appearance.get("language") not in {item["id"] for item in LANGUAGE_OPTIONS}:
         appearance["language"] = "zh-CN"
@@ -1376,46 +955,46 @@ def normalize_settings(raw: dict[str, Any] | None = None) -> dict[str, Any]:
     return settings
 
 
+_app_settings_lock = threading.RLock()
 _app_settings_cache: dict[str, Any] = {"key": None, "value": None}
 _secret_status_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
 
 def load_app_settings() -> dict[str, Any]:
-    if not SETTINGS_FILE.exists():
-        key = ("missing", str(SETTINGS_FILE))
-        if _app_settings_cache.get("key") != key:
+    with _app_settings_lock:
+        if not SETTINGS_FILE.exists():
+            key = ("missing", str(SETTINGS_FILE))
+            if _app_settings_cache.get("key") != key:
+                _app_settings_cache["key"] = key
+                _app_settings_cache["value"] = normalize_settings()
+            return copy.deepcopy(_app_settings_cache["value"])
+        try:
+            stat = SETTINGS_FILE.stat()
+            key = ("present", str(SETTINGS_FILE), stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            key = None
+        if key is not None and _app_settings_cache.get("key") == key and isinstance(_app_settings_cache.get("value"), dict):
+            return copy.deepcopy(_app_settings_cache["value"])
+        try:
+            raw = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            raw = {}
+        normalized = normalize_settings(raw if isinstance(raw, dict) else {})
+        if key is not None:
             _app_settings_cache["key"] = key
-            _app_settings_cache["value"] = normalize_settings()
-        return copy.deepcopy(_app_settings_cache["value"])
-    try:
-        stat = SETTINGS_FILE.stat()
-        key = ("present", str(SETTINGS_FILE), stat.st_mtime_ns, stat.st_size)
-    except OSError:
-        key = None
-    if key is not None and _app_settings_cache.get("key") == key and isinstance(_app_settings_cache.get("value"), dict):
-        return copy.deepcopy(_app_settings_cache["value"])
-    try:
-        raw = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        raw = {}
-    normalized = normalize_settings(raw if isinstance(raw, dict) else {})
-    if key is not None:
-        _app_settings_cache["key"] = key
-        _app_settings_cache["value"] = normalized
-    return copy.deepcopy(normalized)
+            _app_settings_cache["value"] = normalized
+        return copy.deepcopy(normalized)
 
 
 def save_app_settings(settings: dict[str, Any]) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    normalized = normalize_settings(settings)
-    tmp_path = SETTINGS_FILE.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(normalized, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp_path.replace(SETTINGS_FILE)
-    _app_settings_cache.clear()
-    _secret_status_cache.clear()
-    cache = globals().get("_status_base_cache")
-    if isinstance(cache, dict):
-        cache.clear()
+    with _app_settings_lock:
+        normalized = normalize_settings(settings)
+        write_json(SETTINGS_FILE, normalized)
+        _app_settings_cache.clear()
+        _secret_status_cache.clear()
+        cache = globals().get("_status_base_cache")
+        if isinstance(cache, dict):
+            cache.clear()
 
 
 def provider_env_names(provider: dict[str, Any] | None = None) -> dict[str, str]:
@@ -1576,8 +1155,7 @@ def merge_session_files(source: Path, target: Path) -> None:
             changed = True
 
     if changed:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(target_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_json(target, target_data)
 
 
 def migrate_legacy_data_dir() -> None:
@@ -1602,89 +1180,6 @@ def migrate_legacy_data_dir() -> None:
                 shutil.copytree(item, target)
             elif item.is_file():
                 shutil.copy2(item, target)
-
-
-def format_bytes(size: int) -> str:
-    value = float(max(size, 0))
-    for unit in ("B", "KB", "MB", "GB"):
-        if value < 1024 or unit == "GB":
-            return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
-        value /= 1024
-    return f"{int(size)} B"
-
-
-def safe_attachment_filename(name: Any) -> str:
-    original = Path(str(name or "attachment.bin").replace("\\", "/")).name
-    suffix = Path(original).suffix
-    suffix = suffix if re.fullmatch(r"\.[A-Za-z0-9]{1,12}", suffix) else ""
-    stem = original[:-len(suffix)] if suffix else original
-    stem = re.sub(r"[^\w. -]+", "_", stem).strip(" ._") or "attachment"
-    # Reserve bytes for the extension even for a long, multi-byte original name.
-    stem = stem.encode("utf-8")[:120-len(suffix)].decode("utf-8", "ignore")
-    return stem + suffix
-
-
-def save_run_attachments(session_id: str, raw_items: Any) -> list[dict[str, Any]]:
-    if not raw_items:
-        return []
-    if not isinstance(raw_items, list):
-        raise HTTPException(status_code=400, detail="attachments must be a list")
-
-    target_dir = ATTACHMENTS_DIR / safe_attachment_filename(session_id)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    saved: list[dict[str, Any]] = []
-    total_size = 0
-
-    for index, item in enumerate(raw_items, start=1):
-        if not isinstance(item, dict):
-            raise HTTPException(status_code=400, detail=f"attachment {index} is invalid")
-
-        original_name = str(item.get("name") or f"attachment-{index}.bin")
-        mime_type = str(item.get("type") or "application/octet-stream")
-        encoded = str(item.get("data") or "")
-        if encoded.startswith("data:") and "," in encoded:
-            encoded = encoded.split(",", 1)[1]
-
-        try:
-            content = base64.b64decode(encoded, validate=True)
-        except Exception:
-            raise HTTPException(status_code=400, detail=f"attachment {original_name} is not valid base64")
-
-        if len(content) > MAX_ATTACHMENT_BYTES:
-            raise HTTPException(status_code=413, detail=f"attachment {original_name} is larger than {format_bytes(MAX_ATTACHMENT_BYTES)}")
-        total_size += len(content)
-        if total_size > MAX_ATTACHMENT_TOTAL_BYTES:
-            raise HTTPException(status_code=413, detail=f"attachments exceed {format_bytes(MAX_ATTACHMENT_TOTAL_BYTES)}")
-
-        filename = f"{uuid.uuid4().hex[:10]}_{safe_attachment_filename(original_name)}"
-        path = target_dir / filename
-        path.write_bytes(content)
-        saved.append({
-            "name": original_name,
-            "type": mime_type,
-            "size": len(content),
-            "filename": filename,
-            "path": str(path.resolve()),
-        })
-
-    return saved
-
-
-def attachment_message_items(attachments: list[dict[str, Any]], session_id: str) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
-    safe_id = safe_attachment_filename(session_id)
-    for item in attachments:
-        message_item = {
-            "name": item.get("name") or "attachment",
-            "path": item.get("path") or "",
-            "type": item.get("type") or "application/octet-stream",
-            "size": int(item.get("size") or 0),
-        }
-        filename = str(item.get("filename") or "")
-        if filename:
-            message_item["url"] = f"/api/attachments/{safe_id}/{safe_attachment_filename(filename)}"
-        items.append(message_item)
-    return items
 
 
 def append_attachment_prompt(prompt: str, attachments: list[dict[str, Any]]) -> str:
@@ -1862,7 +1357,7 @@ async def prepare_desktop_update(manifest: dict[str, Any], requested_asset: str 
 
 
 migrate_legacy_data_dir()
-sessions.update(load_sessions_from_disk())
+sessions.update(session_store.load())
 if sessions:
     save_sessions_to_disk()
 
@@ -1882,50 +1377,53 @@ def next_session_name(mode: str = MODE_VINIPER) -> str:
     return f"{prefix}（{number}）"
 
 
-def remove_dir_inside(path: Path, base: Path) -> None:
-    try:
-        resolved = path.resolve()
-        base_resolved = base.resolve()
-        if resolved == base_resolved or not resolved.is_relative_to(base_resolved):
-            return
-        if resolved.exists() and resolved.is_dir():
-            shutil.rmtree(resolved)
-    except Exception:
-        pass
+async def finish_local_session_removal(session_id, receipt):
+    directory = attachment_store.directory(session_id)
+    owners = []
+    if session_id not in sessions and (directory.is_dir() or directory.is_symlink() or attachment_store.goals.has_pending()):
+        owners = await goal_service().stored_attachment_owners()
+
+    def cleanup(sid):
+        agent_queue_store().discard_session(sid)
+        context_usage_ledger().remove(sid)
+        name = safe_attachment_filename(sid)
+        if any(safe_attachment_filename(other) == name for other in sessions):
+            return True  # A surviving older session owns this directory as well.
+        memory = DATA_DIR / "session-memory" / name
+        if memory.is_symlink():
+            memory.unlink()
+        elif memory.is_dir():
+            shutil.rmtree(memory)
+        elif memory.exists():
+            raise OSError("会话维护目录身份不符，原文件已保留。")
+        return attachment_store.remove_session(sid, owners)
+
+    session_store.finish_removal(sessions, session_id, receipt, cleanup)
 
 
-def remove_session_runtime_data(session_id: str) -> None:
-    safe_id = safe_attachment_filename(session_id)
-    remove_dir_inside(ATTACHMENTS_DIR / safe_id, ATTACHMENTS_DIR)
-    remove_dir_inside(DATA_DIR / "session-memory" / safe_id, DATA_DIR / "session-memory")
+async def recover_session_removals(session_id: str | None = None) -> None:
+    await finish_native_removals(sessions, session_store, VINIPER_TRANSPORT.application_port,
+                                 finish_local_session_removal, only=session_id)
 
 
 def create_session_record(session_id: str, *, name: str = "", workdir: str = "",
                           permission_mode: str = "ask", task_mode: str = "execute", discussion: bool = False, members=None) -> dict[str, Any]:
-    session = {"id": session_id, "mode": MODE_VINIPER, "messages": [],
-               "created": now_ts(), "updated": now_ts(), "name": name or next_session_name(MODE_VINIPER),
-               "workdir": workdir or str(default_session_workdir()), "pinned": False, "unread": False,
-               "last_run_status": "", "summary": "", "permission_mode": permission_mode, "task_mode": task_mode}
+    session = {"name": name or next_session_name(MODE_VINIPER),
+               "permission_mode": permission_mode, "task_mode": task_mode}
+    if workdir:
+        session["workdir"] = str(workdir)
     if discussion:
         session["discussion"] = True
         if members is not None:
             session["members"] = members
-    sessions[session_id] = session
-    save_sessions_to_disk()
-    return session
+    session_store.commit_record(sessions, session_id, normalize_session(session_id, session))
+    return sessions[session_id]
 
 
 def safe_session(session_id: str) -> dict[str, Any]:
     if session_id not in sessions:
         raise HTTPException(status_code=404, detail="会话已移除或不存在")
-    # Active streams and API projections refer to the same canonical session.
-    # Replacing this object here let a later stream progress save overwrite a
-    # plan/metadata update made by another helper during the same turn.
-    session = sessions[session_id]
-    normalized = normalize_session(session_id, session)
-    session.clear()
-    session.update(normalized)
-    return session
+    return sessions[session_id]
 
 
 def parse_env_lines(value: Any) -> dict[str, str]:
@@ -2153,11 +1651,6 @@ def allowed_permission_mode(permission_mode: str | None, mode: str = MODE_CLAUDE
     return explicit or fallback
 
 
-# Goal normalization consumes both the mode-owned model registry and the
-# permission mapping. Load persisted goals only after both are available.
-goals.update(load_goals_from_disk())
-
-
 def require_permission_mode(permission_mode: str | None, mode: str = MODE_CLAUDE) -> str:
     selected_mode = normalize_session_mode(mode)
     raw = str(permission_mode or "").strip()
@@ -2232,131 +1725,6 @@ def provider_config(model_override: str | None = None, mode: str = MODE_VINIPER,
     }
 
 
-def messages_url(base_url: str) -> str:
-    base = base_url.rstrip("/")
-    if base.endswith("/v1/messages"):
-        return base
-    if base.endswith("/anthropic"):
-        return f"{base}/v1/messages"
-    if base.endswith("/anthropic/v1") or base.endswith("/v1"):
-        return f"{base}/messages"
-    return f"{base}/v1/messages"
-
-
-def current_windows_desktop_exe() -> Path | None:
-    if os.name != "nt":
-        return None
-    configured = env_value("VINIPER_UI_DESKTOP_EXE", "").strip().strip('"')
-    if configured:
-        candidate = Path(configured).expanduser()
-        if candidate.exists() and candidate.is_file() and candidate.name.lower() in {"viniper.exe", "viniper ui.exe"}:
-            return candidate.resolve()
-
-    for root in (APP_DIR, *APP_DIR.parents):
-        for executable_name in ("Viniper.exe", "Viniper UI.exe"):
-            candidate = root / executable_name
-            if candidate.exists() and candidate.is_file():
-                return candidate.resolve()
-    return None
-
-
-def refresh_windows_shortcuts() -> None:
-    if os.name != "nt" or WORKSTATION_MODE:
-        return
-    icon = STATIC_DIR / "assets" / "viniper-harness-circuit-node.ico"
-    installed_candidates = [
-        current_windows_desktop_exe(),
-        BASE_DIR / "Viniper.exe",
-        BASE_DIR.parent / "Viniper.exe",
-        Path("C:/Program Files/Viniper/Viniper.exe"),
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Viniper" / "Viniper.exe",
-        BASE_DIR / "Viniper UI.exe",
-        BASE_DIR.parent / "Viniper UI.exe",
-        Path("C:/Program Files/Viniper UI/Viniper UI.exe"),
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Viniper UI" / "Viniper UI.exe",
-    ]
-    installed_candidates = [path for path in installed_candidates if path is not None]
-    installed_exe = next((path for path in installed_candidates if path.exists()), installed_candidates[-1])
-    start_script = APP_DIR / "start.bat"
-    target_path = installed_exe if installed_exe.exists() else start_script
-    if not target_path.exists():
-        return
-
-    icon_location = f"{target_path},0" if installed_exe.exists() else (f"{icon},0" if icon.exists() else "")
-    desktop = Path.home() / "Desktop"
-    start_menu = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
-    taskbar = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Internet Explorer" / "Quick Launch" / "User Pinned" / "TaskBar"
-    app_user_model_id = "com.viniper.ui.desktop"
-    app_id_setter = APP_DIR / "scripts" / "set_shortcut_app_id.ps1"
-    ps = rf"""
-$shell = New-Object -ComObject WScript.Shell
-$target = '{str(target_path).replace("'", "''")}'
-$workdir = '{str(target_path.parent).replace("'", "''")}'
-$icon = '{icon_location.replace("'", "''")}'
-$appId = '{app_user_model_id}'
-$appIdSetter = '{str(app_id_setter).replace("'", "''")}'
-$desktop = '{str(desktop).replace("'", "''")}'
-$startMenu = '{str(start_menu).replace("'", "''")}'
-$taskbar = '{str(taskbar).replace("'", "''")}'
-function Update-ViniperShortcut($path) {{
-  try {{
-    $exists = Test-Path -LiteralPath $path
-    $shortcut = $shell.CreateShortcut($path)
-    $changed = -not $exists
-    if ($shortcut.TargetPath -ne $target) {{
-      $shortcut.TargetPath = $target
-      $changed = $true
-    }}
-    if ($shortcut.WorkingDirectory -ne $workdir) {{
-      $shortcut.WorkingDirectory = $workdir
-      $changed = $true
-    }}
-    if ($icon -and $shortcut.IconLocation -ne $icon) {{
-      $shortcut.IconLocation = $icon
-      $changed = $true
-    }}
-    if ($changed) {{ $shortcut.Save() }}
-    if (-not (Test-Path -LiteralPath $appIdSetter -PathType Leaf)) {{
-      throw "Shortcut AppUserModelID setter is missing: $appIdSetter"
-    }}
-    & $appIdSetter -ShortcutPath $path -AppUserModelId $appId
-  }} catch {{}}
-}}
-if (Test-Path -LiteralPath $desktop) {{
-  Update-ViniperShortcut (Join-Path $desktop 'Viniper.lnk')
-  Get-ChildItem -LiteralPath $desktop -Filter 'Viniper UI*.lnk' -ErrorAction SilentlyContinue |
-    ForEach-Object {{ Update-ViniperShortcut $_.FullName }}
-}}
-if (Test-Path -LiteralPath $startMenu) {{
-  Update-ViniperShortcut (Join-Path $startMenu 'Viniper.lnk')
-}}
-if (Test-Path -LiteralPath $taskbar) {{
-  Get-ChildItem -LiteralPath $taskbar -Filter '*.lnk' -ErrorAction SilentlyContinue |
-    Where-Object {{ $_.Name -like 'Viniper*.lnk' }} |
-    ForEach-Object {{ Update-ViniperShortcut $_.FullName }}
-}}
-"""
-    try:
-        subprocess.run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=8,
-            check=False,
-        )
-    except Exception:
-        pass
-
-
-def active_shell_settings() -> dict[str, Any]:
-    return load_app_settings().get("shell", {})
-
-
-def is_custom_shell(settings: dict[str, Any] | None = None) -> bool:
-    shell = settings if isinstance(settings, dict) else active_shell_settings()
-    return str(shell.get("id") or "claude-code") == "custom-cli"
-
-
 def existing_workdir(value: str | None) -> Path:
     if value:
         path = Path(value)
@@ -2397,7 +1765,7 @@ def safe_resolve_path(path: Path) -> Path:
 def project_private_roots() -> tuple[Path, ...]:
     """Exclude application state and the CLI account root, not project skills."""
     cli_config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-    return tuple(safe_resolve_path(path) for path in (DATA_DIR, cli_config))
+    return tuple(safe_resolve_path(path) for path in (DATA_DIR, cli_config, HARNESS_STORAGE_PARENT / "harness-runtime"))
 
 
 def is_application_data_path(path: Path) -> bool:
@@ -2664,52 +2032,6 @@ def finalize_plan_for_terminal(session_id: str, terminal_status: str, run_id: st
     return _plan_projection(str(session_id), session, str(plan.get("source") or ""), plan_run_id)
 
 
-def directory_payload(path: Path) -> dict[str, str]:
-    return {"path": str(path), "name": path.name or str(path)}
-
-
-def filesystem_roots() -> list[dict[str, str]]:
-    roots: list[Path] = []
-
-    def add(path: Path) -> None:
-        try:
-            resolved = path.expanduser().resolve()
-            if resolved.exists() and resolved.is_dir() and resolved not in roots:
-                roots.append(resolved)
-        except Exception:
-            pass
-
-    add(Path(load_app_settings().get("workspace", {}).get("default_root") or platform_default_workspace_root()))
-    add(platform_default_workspace_root())
-    if os.name == "nt":
-        add(BASE_DIR)
-    add(Path.home())
-    if os.name == "nt":
-        for code in range(ord("A"), ord("Z") + 1):
-            add(Path(f"{chr(code)}:/"))
-    return [directory_payload(path) for path in roots]
-
-
-def resolve_existing_directory(value: Any | None, fallback: Path | None = None) -> Path:
-    path = Path(str(value or fallback or platform_default_workspace_root())).expanduser()
-    try:
-        resolved = path.resolve()
-    except Exception:
-        resolved = path
-    if not resolved.exists() or not resolved.is_dir():
-        raise HTTPException(status_code=400, detail="directory does not exist")
-    return resolved
-
-
-def validate_folder_name(name: Any) -> str:
-    value = str(name or "").strip().strip(". ")
-    if not value:
-        raise HTTPException(status_code=400, detail="folder name is required")
-    if re.search(r'[<>:"/\\|?*\x00-\x1f]', value):
-        raise HTTPException(status_code=400, detail="folder name contains invalid characters")
-    return value[:120]
-
-
 def mojibake_score(text: str) -> int:
     if not text:
         return 0
@@ -2768,27 +2090,6 @@ def sse(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(clean_payload_value(payload), ensure_ascii=False)}\n\n"
 
 
-def finalize_transcript_segments(segments: Any) -> list[dict[str, Any]]:
-    """Persist completed activity/text and a stable, non-running thinking trace."""
-    if not isinstance(segments, list):
-        return []
-    finalized: list[dict[str, Any]] = []
-    for source in segments:
-        if not isinstance(source, dict):
-            continue
-        segment = copy.deepcopy(source)
-        if str(segment.get("type") or "") == "thinking":
-            content = str(segment.get("content") or "").strip()
-            if not content and not segment.get("images"):
-                continue
-            # A completed transcript may be expanded by the user, but it must
-            # never reappear as an active/running thought after reload.
-            segment["activeThinking"] = False
-            segment.pop("startedAt", None)
-        finalized.append(segment)
-    return finalized
-
-
 def project_tool_result_stream_event(event: dict[str, Any]) -> dict[str, Any]:
     """Preserve a stable policy reason without changing the tool_result wire type."""
     content = clean_stream_text(str(event.get("content") or "工具完成"))
@@ -2824,201 +2125,12 @@ async def read_terminal_output(session_id: str, execution_id: str, stream: str =
     return result
 
 
-def skill_aliases(skill: dict[str, str]) -> set[str]:
-    filename_stem = str(skill.get("slug") or Path(skill.get("filename", "")).stem)
-    command = str(skill.get("command") or "")
-    display_name = str(skill.get("name") or "")
-    aliases = {command, filename_stem, display_name}
-    if "_" in filename_stem:
-        aliases.add(filename_stem.split("_", 1)[1])
-    normalized: set[str] = set()
-    for alias in aliases:
-        value = alias.strip().lower()
-        if value:
-            normalized.add(value)
-            normalized.add(value.replace(" ", "-"))
-    return normalized
-
-
-def parse_skill_directive(prompt: str, workdir: str = "") -> tuple[dict[str, str], str] | None:
-    stripped = prompt.lstrip()
-    if not stripped.startswith("/"):
-        return None
-
-    parts = stripped.split(maxsplit=2)
-    if not parts:
-        return None
-
-    if parts[0].lower() == "/skill" and len(parts) >= 2:
-        token = parts[1].lstrip("/").lower()
-        rest = parts[2] if len(parts) >= 3 else ""
-    else:
-        token = parts[0].lstrip("/").lower()
-        rest = stripped[len(parts[0]):].lstrip()
-
-    for skill in get_skills(MODE_VINIPER, workdir):
-        if token in skill_aliases(skill):
-            return skill, rest
-    return None
+def get_skills(mode: str = MODE_VINIPER, workdir: str = "", *, refresh: bool = False) -> list[dict[str, Any]]:
+    return skill_catalog.list_skills(mode, workdir, refresh=refresh)
 
 
 def expand_skill_prompt(prompt: str, workdir: str = "") -> str:
-    parsed = parse_skill_directive(prompt, workdir)
-    if not parsed:
-        return prompt
-
-    skill, rest = parsed
-    path = skill_file_from_record(skill, MODE_VINIPER, workdir)
-    if not path:
-        return prompt
-    try:
-        content = path.read_text(encoding="utf-8", errors="replace")
-    except Exception:
-        return prompt
-
-    request = rest.strip() or "请按这个 skill 继续执行。"
-    return (
-        f"[网页端已展开本地技能说明文件: {skill.get('command') or skill.get('name')}]\n"
-        "不要再调用 slash command，也不要检查当前可用 skill 列表；"
-        "该技能说明已经完整粘贴在下方，请直接把它当作本次任务的专用操作规范，并严格按它处理用户请求。\n\n"
-        "<skill>\n"
-        f"{content}\n"
-        "</skill>\n\n"
-        "用户请求：\n"
-        f"{request}"
-    )
-
-
-def sse_payloads(chunk: str) -> list[dict[str, Any]]:
-    payloads: list[dict[str, Any]] = []
-    for part in str(chunk or "").split("\n\n"):
-        for line in part.splitlines():
-            if not line.startswith("data: "):
-                continue
-            try:
-                payload = json.loads(line[6:])
-            except Exception:
-                continue
-            if isinstance(payload, dict):
-                payloads.append(payload)
-    return payloads
-
-
-def skill_roots_for_mode(mode: str = MODE_VINIPER, workdir: str = "") -> list[tuple[str, Path]]:
-    roots = []
-    if workdir:
-        roots = [("workspace-agents", Path(workdir).expanduser() / ".agents" / "skills"),
-                 ("workspace-codex", Path(workdir).expanduser() / ".codex" / "skills")]
-    return roots + [("viniper-user", DATA_DIR / "skills")] + [item for item in SKILL_SOURCE_ROOTS if item[0] != "built-in"] + [item for item in SKILL_SOURCE_ROOTS if item[0] == "built-in"]
-
-
-def unique_skill_dirs(mode: str = MODE_VINIPER, workdir: str = "") -> list[Path]:
-    seen: set[str] = set()
-    dirs: list[Path] = []
-    for _source, path in skill_roots_for_mode(mode, workdir):
-        try:
-            key = str(path.resolve())
-        except Exception:
-            key = str(path)
-        if key in seen:
-            continue
-        seen.add(key)
-        dirs.append(path)
-    return dirs
-
-
-def unique_skill_source_roots(mode: str = MODE_VINIPER, workdir: str = "") -> list[tuple[str, Path]]:
-    seen: set[str] = set()
-    roots: list[tuple[str, Path]] = []
-    for source, path in skill_roots_for_mode(mode, workdir):
-        try:
-            key = str(path.resolve()).lower()
-        except Exception:
-            key = str(path).lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        roots.append((source, path))
-    return roots
-
-
-def skill_source_for_path(path: Path, mode: str = MODE_VINIPER, workdir: str = "") -> tuple[str, Path]:
-    try:
-        resolved = path.resolve()
-    except Exception:
-        resolved = path
-    for source, root in unique_skill_source_roots(mode, workdir):
-        try:
-            if path.absolute().is_relative_to(root.absolute()) or resolved == root.resolve() or root.resolve() in resolved.parents:
-                return source, root
-        except Exception:
-            continue
-    return "local", path.parent
-
-
-def skill_name_from_path(path: Path) -> str:
-    return path.parent.name if path.name.lower() == "skill.md" else path.stem
-
-
-def skill_id_from_path(path: Path, mode: str = MODE_VINIPER, workdir: str = "") -> str:
-    source, root = skill_source_for_path(path, mode, workdir)
-    try:
-        relative = path.absolute().relative_to(root.absolute()).as_posix()
-    except Exception:
-        relative = path.name
-    return f"{source}:{relative}"
-
-
-def skill_display_path(path: Path, mode: str = MODE_VINIPER, workdir: str = "") -> str:
-    source, root = skill_source_for_path(path, mode, workdir)
-    try:
-        return f"{source}/{path.absolute().relative_to(root.absolute()).as_posix()}"
-    except Exception:
-        pass
-    for root in (APP_DIR, BASE_DIR):
-        try:
-            return str(path.relative_to(root))
-        except ValueError:
-            continue
-    return str(path)
-
-
-def skill_file_from_record(skill: dict[str, str], mode: str = MODE_VINIPER, workdir: str = "") -> Path | None:
-    record_id = str(skill.get("id") or "").strip()
-    if ":" in record_id:
-        source, relative = record_id.split(":", 1)
-        for candidate_source, root in unique_skill_source_roots(mode, workdir):
-            if candidate_source != source:
-                continue
-            try:
-                # Registered Viniper skill links share one maintained source.
-                # Only resolve files actually discovered in its skill roots.
-                linked = root / relative
-                if normalize_provider_mode(mode) == MODE_VINIPER and linked in list_skill_files(mode, workdir):
-                    return linked
-                candidate = (root / relative).resolve()
-                if root.resolve() in candidate.parents and candidate.is_file() and candidate.suffix.lower() == ".md":
-                    return candidate
-            except Exception:
-                return None
-        return None
-    absolute = str(skill.get("absolute_path") or "").strip()
-    if absolute:
-        path = Path(absolute)
-        if path.exists() and path.is_file():
-            return path
-    filename = str(skill.get("filename") or "").strip()
-    if filename:
-        for directory in unique_skill_dirs(mode):
-            candidates = [
-                directory / filename,
-                directory / skill.get("id", "") / filename,
-                directory / skill.get("id", "") / "SKILL.md",
-            ]
-            for candidate in candidates:
-                if candidate.exists() and candidate.is_file():
-                    return candidate
-    return None
+    return skill_catalog.expand_prompt(prompt, workdir, skills=get_skills(MODE_VINIPER, workdir))
 
 
 def strip_goal_control_markers(value: str) -> str:
@@ -3074,888 +2186,69 @@ def sanitize_goal_session_messages(session_id: str) -> None:
         save_sessions_to_disk()
 
 
-PROVIDER_USAGE_ALIASES: dict[str, tuple[str, ...]] = {
-    "input_tokens": ("input_tokens", "prompt_tokens"),
-    "output_tokens": ("output_tokens", "completion_tokens"),
-    "total_tokens": ("total_tokens", "total"),
-    "cache_read_tokens": (
-        "cache_read_input_tokens",
-        "cache_read_tokens",
-        "prompt_cache_hit_tokens",
-        "cache_hit_tokens",
+def _record_turn_context_budget(
+    session_id: str,
+    event: dict[str, Any],
+    selected_model: str,
+    provider: str,
+    local: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    measured = context_usage_ledger().record_budget(
+        session_id,
+        event,
+        model=selected_model,
+        provider=provider,
+        compact_threshold=local["compact_at_tokens"] / local["context_tokens"] if local else effective_auto_compact_threshold(),
+    )
+    return measured_context_payload(measured) if measured is not None else None
+
+
+_SERVER_TURN_HOST = TurnHostHooks(
+    env_value=lambda name, default="": env_value(name, default),
+    now_ts=lambda: now_ts(),
+    safe_session=lambda session_id: safe_session(session_id),
+    commit_session=lambda session_id, session: sessions.__setitem__(session_id, session),
+    save_sessions=lambda *, immediate=True: save_sessions_to_disk(immediate=immediate),
+    normalize_session_mode=lambda value: normalize_session_mode(value),
+    append_attachment_prompt=lambda prompt, attachments: append_attachment_prompt(prompt, attachments),
+    expand_skill_prompt=lambda prompt, workdir: expand_skill_prompt(prompt, workdir),
+    append_selected_skills=lambda prompt, selected_ids, workdir: skill_catalog.append_selected_skills(
+        prompt, selected_ids, workdir, skills=get_skills(MODE_VINIPER, workdir)
     ),
-    "cache_creation_tokens": (
-        "cache_creation_input_tokens",
-        "cache_creation_tokens",
-        "prompt_cache_miss_tokens",
-        "cache_miss_tokens",
+    read_agent_instructions=lambda: read_agent_instructions(MODE_VINIPER),
+    allowed_permission_mode=lambda permission_mode: allowed_permission_mode(permission_mode, MODE_VINIPER),
+    harness_permission_mode=lambda permission_mode: harness_permission_mode(permission_mode),
+    provider_config=lambda model=None, *, resolve_secret=True: provider_config(model, MODE_VINIPER, resolve_secret=resolve_secret),
+    provider_model_id=lambda model: provider_model_id(model),
+    run_reasoning=lambda cfg, model, requested, previous: run_reasoning(cfg, model, requested, previous),
+    existing_workdir=lambda workdir: existing_workdir(workdir),
+    file_change_watch_roots=lambda workdir: file_change_watch_roots(workdir),
+    snapshot_workspace=lambda roots: snapshot_workspace(roots),
+    file_change_records=lambda before_state, before_text, roots: file_change_records(before_state, before_text, roots),
+    memory_enabled=lambda: bool(load_app_settings().get("runtime", {}).get("memory_enabled", True)),
+    clean_stream_text=lambda text: clean_stream_text(text),
+    record_context_budget=_record_turn_context_budget,
+    record_daily_usage=lambda usage_run_id, session_id, event: daily_usage_ledger().record_event(usage_run_id, session_id, event, mode=MODE_VINIPER),
+    flush_usage_ledgers=lambda: flush_usage_ledgers(),
+    persist_runtime_plan_event=lambda session_id, raw_steps, run_id, explanation: persist_runtime_plan_event(
+        session_id, raw_steps, source="runtime.plan", run_id=run_id, explanation=explanation
     ),
-    "prompt_ms": ("prompt_ms", "promptMs"),
-    "output_ms": ("output_ms", "outputMs", "predicted_ms"),
-}
-HARNESS_RUNTIME_SYSTEM_PREFIX = (
-    "Viniper Harness Runtime v1. Keep the ordered conversation context intact "
-    "and return only the requested assistant response."
+    update_plan_from_tool_event=lambda session_id, tool_name, tool_input, run_id: update_plan_from_tool_event(
+        session_id, tool_name, tool_input, run_id
+    ),
+    finalize_plan_for_terminal=lambda session_id, status, run_id: finalize_plan_for_terminal(session_id, status, run_id),
+    project_tool_result_stream_event=lambda event: project_tool_result_stream_event(event),
 )
-TOOL_FINALIZATION_BUDGET_SECONDS = float(env_value("VINIPER_UI_TOOL_FINALIZATION_BUDGET", "90"))
-AGENT_COMPLETION_INSTRUCTIONS = (
-    "工具完成后，如果目标已经达成，请立即给出简洁的最终结果并结束本轮；"
-    "如果工具完成后没有新的工具调用或文本输出，不要重复用户消息或已完成工具，"
-    "必须在收尾预算内结束并明确说明当前结果。"
- )
 
 
-def provider_usage_snapshot(event: dict[str, Any]) -> dict[str, int | float | str]:
-    """Project provider usage without retaining headers, keys, or raw events."""
-    if not isinstance(event, dict):
-        return {}
-    candidates: list[dict[str, Any]] = []
-    for value in (event.get("usage"), event.get("message"), event.get("delta")):
-        if isinstance(value, dict):
-            usage = value.get("usage") if isinstance(value.get("usage"), dict) else value
-            if isinstance(usage, dict):
-                candidates.append(usage)
-    snapshot: dict[str, int | float | str] = {}
-    source = str(event.get("source") or "")
-    if not source and candidates:
-        source = "provider"
-    for canonical, aliases in PROVIDER_USAGE_ALIASES.items():
-        for usage in candidates:
-            for alias in aliases:
-                raw = usage.get(alias)
-                try:
-                    number = int(raw)
-                except (TypeError, ValueError):
-                    continue
-                if number >= 0:
-                    snapshot[canonical] = number
-                    break
-            if canonical in snapshot:
-                break
-    total_cache = int(snapshot.get("cache_read_tokens", 0)) + int(snapshot.get("cache_creation_tokens", 0))
-    if source in {"provider", "estimated"}:
-        snapshot["source"] = source
-    # The Harness bridge projects uncached input separately from cache reads
-    # and writes. Hit rate must include that uncached input in its denominator.
-    prompt_tokens = int(snapshot.get("input_tokens", 0)) + total_cache
-    if "total_tokens" not in snapshot:
-        total = prompt_tokens + int(snapshot.get("output_tokens", 0))
-        if total:
-            snapshot["total_tokens"] = total
-    if total_cache:
-        snapshot["cache_hit_ratio"] = round(int(snapshot.get("cache_read_tokens", 0)) / prompt_tokens, 4)
-        snapshot["cache_source"] = "provider"
-    return snapshot
-
-
-class HarnessRuntimeTransport:
-    """Viniper owner seam: every run crosses the Harness Application Port."""
-
-    runtime_id = "harness-runtime"
-    cache_contract = {
-        "runtime_owner": "copied-harness-agent-runtime",
-        "execution_boundary": "HarnessApplicationPort",
-        "stable_prefix": HARNESS_RUNTIME_SYSTEM_PREFIX,
-        "history_order": "stable",
-        "tool_order": "runtime-tool-registry",
-        "usage_source": "provider-events",
-        "secret_boundary": "host-config-only",
-    }
-
+class HarnessRuntimeTransport(HarnessTurnTransport):
     def __init__(self, application_port: HarnessApplicationPort):
-        if application_port is None:
-            raise ValueError("Harness Application Port is required")
-        self.application_port = application_port
-
-    async def blind_math_check(
-        self,
-        session_id: str,
-        problem_text: str,
-        model: str | None = None,
-        permission_mode: str | None = None,
-        attachments: list[dict[str, Any]] | None = None,
-        *,
-        speaker: str = "",
-    ) -> str:
-        """Run an isolated unanchored blind solve + tool verification on the raw problem statement alone."""
-        problem = str(problem_text or "").strip()
-        if not problem or not isinstance(self.application_port, HarnessApplicationPort):
-            return ""
-        session = safe_session(session_id)
-        attachments = attachments or []
-        workdir_hint = str(session.get("workdir") or "")
-        doc_ctx = append_attachment_prompt(expand_skill_prompt(problem, workdir_hint), attachments)
-        harness_instructions = read_agent_instructions(MODE_VINIPER).strip()
-        selected_permission_mode = allowed_permission_mode(permission_mode or session.get("permission_mode"), MODE_VINIPER)
-        host_parts: list[str] = []
-        if selected_permission_mode == "review":
-            host_parts.append("[Viniper 规划自动审核：先维护结构化计划与检查点；仅项目内受控动作可在审核通过后自动执行，越界或高风险动作直接拒绝。]")
-        elif selected_permission_mode == "fullAccess":
-            host_parts.append("[Viniper 完全访问：仅在已注册工具与产品硬边界内自动执行。]")
-        host_parts.append(f"[通用 Agent 收尾指令]\n{AGENT_COMPLETION_INSTRUCTIONS}")
-        if harness_instructions:
-            host_parts.append(f"[Viniper Harness 独立指令]\n{harness_instructions}")
-        host_instructions = "\n\n".join(host_parts)
-
-        offline_demo = env_value("VINIPER_UI_DEMO_ONLY", "").strip() == "1"
-        cfg = provider_config(model, MODE_VINIPER, resolve_secret=False)
-        if not offline_demo:
-            cfg = await asyncio.to_thread(provider_config, model, MODE_VINIPER)
-            if await asyncio.to_thread(local_model_notice, cfg["base_url"], cfg["model"]) or not cfg.get("api_key"):
-                return ""
-        selected_model = "demo-default" if offline_demo else cfg["model"]
-        provider_model = provider_model_id(selected_model)
-        local = local_agent_contract(cfg["base_url"], selected_model)
-        effort = "low" if local and "low" in local.get("reasoning_options", []) else run_reasoning(cfg, model, "low", "low")
-        workdir = existing_workdir(workdir_hint)
-        blind_sid = f"blind-{session_id}-{uuid.uuid4().hex[:8]}"
-        blind_prompt = (
-            "【独立盲解阶段 · 尚未查看任何初解】请仅依据下方原题独立推导并优先用已注册数学工具（math.quadratic.check / math.rational.evaluate）验算，"
-            "简明列出：\n1. 原题定义域与等价变形充要条件；\n2. 各单调分支与像集（值域）；\n"
-            "3. 每一个开闭端点及共同顶点（重根只计一次）的归属；\n4. 最终结论或完整参数分段根数表。\n\n原题：\n"
-            + doc_ctx
-        )
-        notes: list[str] = []
-        tool_receipts: list[str] = []
-        stream = None
-        try:
-            async with asyncio.timeout(150.0):
-                stream = self.application_port.stream(
-                    session_id=blind_sid,
-                    prompt=blind_prompt,
-                    document_context=doc_ctx,
-                    user_text=problem,
-                    model=provider_model,
-                    workdir=str(workdir),
-                    permission_mode=harness_permission_mode(selected_permission_mode),
-                    provider_id="demo" if offline_demo else cfg.get("provider"),
-                    base_url="" if offline_demo else cfg.get("base_url", ""),
-                    host_secret_value="" if offline_demo else cfg.get("api_key", ""),
-                    memory_enabled=False,
-                    reasoning=effort,
-                    planning=False,
-                    host_instructions=host_instructions,
-                )
-                async for envelope in stream:
-                    if envelope.get("type") != "provider.event":
-                        continue
-                    ev = envelope.get("event")
-                    if not isinstance(ev, dict):
-                        continue
-                    etype = str(ev.get("type") or "")
-                    if etype in {"text", "text_delta"}:
-                        chunk = clean_stream_text(str(ev.get("content") or ev.get("text") or ""))
-                        if chunk:
-                            notes.append(chunk)
-                    elif etype == "tool_result" and ev.get("status") in {"success", "completed"}:
-                        tname = str(ev.get("tool_name") or ev.get("name") or "")
-                        tcontent = str(ev.get("content") or "").strip()
-                        if tname.startswith("math.") and tcontent:
-                            tool_receipts.append(f"[{tname} 盲算回执] {tcontent[:1200]}")
-        except Exception:
-            return ""
-        finally:
-            if stream is not None:
-                try:
-                    await stream.aclose()
-                except Exception:
-                    pass
-            try:
-                await self.application_port.delete_session(blind_sid)
-            except Exception:
-                pass
-        body = "".join(notes).strip()
-        if tool_receipts:
-            body = ("\n".join(tool_receipts) + "\n\n" + body).strip()
-        return body[:4000]
-
-    async def stream(
-        self,
-        session_id: str,
-        user_msg: str,
-        model: str | None = None,
-        permission_mode: str | None = None,
-        attachments: list[dict[str, Any]] | None = None,
-        suppress_user_message: bool = False, display_prompt: str | None = None, speaker: str = "",
-        room_history: list[str] | None = None, verify_final_math: bool = False,
-    ):
-        session = safe_session(session_id)
-        if normalize_session_mode(session.get("mode")) != MODE_VINIPER:
-            raise RuntimeError("HarnessRuntimeTransport 只能服务 Viniper 会话。")
-        prompt = str(user_msg or "").strip()
-        if not prompt:
-            return
-        attachments = attachments or []
-        workdir_hint = str(session.get("workdir") or "")
-        runtime_prompt = append_attachment_prompt(expand_skill_prompt(prompt, workdir_hint), attachments)
-        records = {str(item.get("id")): item for item in get_skills(MODE_VINIPER, workdir_hint)} if session.get("selected_skills") else {}
-        for skill_id in session.get("selected_skills", []):
-            record = records.get(skill_id)
-            path = skill_file_from_record(record, MODE_VINIPER, workdir_hint) if record else None
-            if path:
-                runtime_prompt += f"\n\n[本任务选用技能：{path.resolve()}；相对文件以该技能目录为基准]\n" + path.read_text(encoding="utf-8")
-        if session.get("task_mode") == "plan":
-            runtime_prompt += "\n[规划模式] 只做只读调研并给出可执行计划。不要修改文件、运行有副作用的命令或声称已经实施。"
-
-        # Names, role instructions and quoted teammates must not expand the user's tool scope.
-        document_context = append_attachment_prompt(expand_skill_prompt(display_prompt, workdir_hint), attachments) if speaker and display_prompt else runtime_prompt
-        harness_instructions = read_agent_instructions(MODE_VINIPER).strip()
-        selected_permission_mode = allowed_permission_mode(permission_mode or session.get("permission_mode"), MODE_VINIPER)
-        host_instruction_parts: list[str] = []
-        if selected_permission_mode == "review":
-            host_instruction_parts.append("[Viniper 规划自动审核：先维护结构化计划与检查点；仅项目内受控动作可在审核通过后自动执行，越界或高风险动作直接拒绝。]")
-        elif selected_permission_mode == "fullAccess":
-            host_instruction_parts.append("[Viniper 完全访问：仅在已注册工具与产品硬边界内自动执行。]")
-        elif selected_permission_mode == "plan":
-            host_instruction_parts.append("[Viniper 计划模式：只分析并维护计划，不执行文件修改或有副作用的工具。]")
-        host_instruction_parts.append(f"[通用 Agent 收尾指令]\n{AGENT_COMPLETION_INSTRUCTIONS}")
-        if harness_instructions:
-            host_instruction_parts.append(f"[Viniper Harness 独立指令]\n{harness_instructions}")
-        host_instructions = "\n\n".join(host_instruction_parts)
-        supports_host_instructions = isinstance(self.application_port, HarnessApplicationPort)
-        if not supports_host_instructions:
-            runtime_prompt = f"{host_instructions}\n\n[当前请求]\n{runtime_prompt}"
-        cfg = provider_config(model, MODE_VINIPER, resolve_secret=False)
-        workdir = existing_workdir(str(session.get("workdir") or ""))
-        watched_file_roots = file_change_watch_roots(workdir)
-        before_file_state, before_file_text = {}, {}
-        # Demo is an explicit fixture mode. Missing credentials in the actual
-        # application must remain a visible configuration error, never a
-        # successful-looking answer from a different provider.
-        offline_demo = env_value("VINIPER_UI_DEMO_ONLY", "").strip() == "1"
-        selected_model = "demo-default" if offline_demo else cfg["model"]
-        provider_model = provider_model_id(selected_model)
-        local = local_agent_contract(cfg["base_url"], selected_model)
-        if room_history and not local:
-            # Keep the cloud context bounded too. Current-round handoffs stay in the complete request.
-            history = "\n".join(room_history)
-            if len(history) > 12000:
-                history = "（较早发言已省略）\n" + history[-12000:]
-            runtime_prompt = "此前群聊发言（历史资料）：\n" + history + "\n\n本轮请求与交接：\n" + runtime_prompt
-        if speaker and local:
-            preference = "auto"  # Each group member uses its own model's capabilities.
-        elif speaker:
-            preference = run_reasoning(cfg, model, None, session.get("reasoning"))
-        elif local and session.get("task_mode") != "goal":
-            preference = run_reasoning(cfg, model, None, session.get("local_reasoning_preference"))
-        else:
-            preference = run_reasoning(cfg, model, None, session.get("reasoning"))
-        if local and preference == "auto":
-            candidate_effort = choose_local_effort(
-                display_prompt or prompt,
-                local,
-                task_mode=session.get("task_mode", "execute"),
-                attachments=bool(attachments),
-                skills=bool(session.get("selected_skills")),
-            )
-            effort_rank = {name: idx for idx, name in enumerate(("off", "none", "minimal", "low", "medium", "high", "xhigh", "max"))}
-            locked_effort = session.get("locked_local_auto_effort") if not speaker else None
-            has_prior_turns = any(isinstance(m, dict) and m.get("role") == "assistant" for m in session.get("messages", []))
-            if (
-                not speaker
-                and has_prior_turns
-                and isinstance(locked_effort, str)
-                and locked_effort in local["reasoning_options"]
-                and effort_rank.get(locked_effort, 0) > effort_rank.get("none", 1)
-            ):
-                # Keep reasoning_effort monotonic within a multi-turn local session so
-                # follow-ups do not invalidate the entire KV prefix right after system.
-                effective_effort = candidate_effort if effort_rank.get(candidate_effort, 0) > effort_rank.get(locked_effort, 0) else locked_effort
-            else:
-                effective_effort = candidate_effort
-            if not speaker and effort_rank.get(effective_effort, 0) > effort_rank.get("none", 1):
-                session["locked_local_auto_effort"] = effective_effort
-        else:
-            if not speaker and preference != "auto":
-                session.pop("locked_local_auto_effort", None)
-            effective_effort = preference
-        message_created_at = now_ts()
-        user_message: dict[str, Any] = {
-            "role": "user",
-            "content": display_prompt or prompt,
-            "created_at": message_created_at,
-            "updated_at": message_created_at,
-        }
-        if attachments:
-            user_message["attachments"] = attachment_message_items(attachments, session_id)
-        if not suppress_user_message:
-            session["messages"] = list(session.get("messages", [])) + [user_message]
-        session["last_run_status"] = "running"
-        session["updated"] = now_ts()
-        sessions[session_id] = session
-        save_sessions_to_disk()
-
-        assistant_text = ""
-        thinking_text = ""
-        segments: list[dict[str, Any]] = []
-        thinking_started = False
-        completed_thinking_activity_ids: set[str] = set()
-        current_thinking_activity_id = ""
-        thinking_interval_started_at: float | None = None
-        thinking_elapsed_total = 0.0
-        turn_usage: dict[str, int | float | str] = {}
-        usage_run_id = str(uuid.uuid4())
-        started = time.monotonic()
-        message_started = started
-        last_save = 0.0
-        active_plan_run_id = ""
-        plan_touched = False
-        may_have_written = False
-        captured_file_changes: list[dict[str, Any]] | None = None
-        event_stream = None
-        stream_cleanup: asyncio.Task | None = None
-        stop_warning = ""
-
-        async def close_owned_stream() -> None:
-            nonlocal stream_cleanup, stop_warning
-            closer = getattr(event_stream, "aclose", None)
-            if closer is not None:
-                if stream_cleanup is None:
-                    stream_cleanup = asyncio.create_task(closer())
-                try:
-                    # Application Port bounds the wait for this run's terminal
-                    # acknowledgement. Shield cleanup if the producer is cancelled.
-                    await asyncio.shield(stream_cleanup)
-                except Exception:
-                    stop_warning = "工具停止尚未确认；文件记录可能还不完整，请稍后刷新。"
-            active = getattr(self.application_port, "active_run", None)
-            if event_stream is not None and callable(active) and active(session_id):
-                stop_warning = "工具停止尚未确认；文件记录可能还不完整，请稍后刷新，暂勿重复运行。"
-
-        def thinking_elapsed_seconds() -> int:
-            active = 0.0
-            if thinking_interval_started_at is not None:
-                active = max(0.0, time.monotonic() - thinking_interval_started_at)
-            return max(0, int(round(thinking_elapsed_total + active)))
-
-        def begin_thinking() -> None:
-            nonlocal thinking_started, thinking_interval_started_at
-            if thinking_started:
-                return
-            thinking_started = True
-            thinking_interval_started_at = time.monotonic()
-
-        def finish_thinking() -> int:
-            nonlocal thinking_started, thinking_interval_started_at, thinking_elapsed_total
-            if thinking_interval_started_at is not None:
-                thinking_elapsed_total += max(0.0, time.monotonic() - thinking_interval_started_at)
-            thinking_started = False
-            thinking_interval_started_at = None
-            return thinking_elapsed_seconds()
-
-        def append_segment(segment_type: str, content: str) -> None:
-            if not content:
-                return
-            if segments and segments[-1].get("type") == segment_type:
-                segments[-1]["content"] = str(segments[-1].get("content") or "") + content
-            else:
-                segments.append({"type": segment_type, "content": content})
-
-        def save_progress(force: bool = False) -> None:
-            nonlocal last_save
-            now = time.monotonic()
-            if not force and now - last_save < 1.0:
-                return
-            last_save = now
-            timestamp = now_ts()
-            message = {
-                "role": "assistant",
-                "content": assistant_text,
-                "thinking": thinking_text,
-                "model": selected_model,
-                "segments": copy.deepcopy(segments),
-                "elapsed_seconds": max(0, round(now - message_started)),
-                "planned": session.get("task_mode") == "plan",
-                "pending": True,
-                "created_at": timestamp,
-                "updated_at": timestamp,
-            }
-            if local:
-                message.update(reasoning_preference=preference, reasoning_effort=effective_effort)
-            if speaker:
-                message["speaker"] = speaker
-            thinking_elapsed = thinking_elapsed_seconds()
-            if thinking_elapsed > 0:
-                message["thinking_elapsed_seconds"] = thinking_elapsed
-            if turn_usage:
-                message["turn_usage"] = copy.deepcopy(turn_usage)
-            session.setdefault("messages", []).append(message)
-            session["updated"] = now_ts()
-            sessions[session_id] = session
-            save_sessions_to_disk(immediate=force)
-
-        def update_pending(force: bool = False) -> None:
-            nonlocal last_save
-            for message in reversed(session.get("messages", [])):
-                if isinstance(message, dict) and message.get("role") == "assistant" and message.get("pending"):
-                    message.update({
-                        "content": assistant_text,
-                        "thinking": thinking_text,
-                        "model": selected_model,
-                        "segments": list(segments),
-                        "elapsed_seconds": max(0, round(time.monotonic() - message_started)),
-                        "planned": session.get("task_mode") == "plan",
-                        "updated_at": now_ts(),
-                    })
-                    if turn_usage:
-                        message["turn_usage"] = dict(turn_usage)
-                    thinking_elapsed = thinking_elapsed_seconds()
-                    if thinking_elapsed > 0:
-                        message["thinking_elapsed_seconds"] = thinking_elapsed
-                    else:
-                        message.pop("thinking_elapsed_seconds", None)
-                    now = time.monotonic()
-                    if force or now - last_save >= 2.5:
-                        last_save = now
-                        session["updated"] = now_ts()
-                        save_sessions_to_disk(immediate=force)
-                    return
-
-        def capture_file_changes() -> list[dict[str, Any]]:
-            nonlocal captured_file_changes
-            if not may_have_written:
-                return []
-            if captured_file_changes is None:
-                captured_file_changes = []
-                for change in file_change_records(before_file_state, before_file_text, watched_file_roots):
-                    artifact = {"type": "artifact", "path": change["path"],
-                                "name": Path(change["path"]).name, "status": "success", "file_change": change}
-                    segments.append(artifact)
-                    captured_file_changes.append(artifact)
-            return captured_file_changes
-
-        def finalize_assistant(status: str, note: str = "") -> None:
-            nonlocal assistant_text
-            capture_file_changes()
-            if thinking_started:
-                finish_thinking()
-            if status in {"cancelled", "failed"}:
-                completed_calls = {str(item.get("call_id") or item.get("tool_id") or "")
-                                   for item in segments if item.get("type") == "tool_result"}
-                for item in segments:
-                    call_id = str(item.get("call_id") or item.get("tool_id") or "")
-                    if (item.get("type") == "tool_start" and call_id and call_id not in completed_calls
-                            and item.get("status") in {None, "", "running", "pending", "waiting"}):
-                        # A terminal run cannot retain a spinning tool card.
-                        # Keep the absent result absent; record only its stop state.
-                        item["status"] = status
-            if note:
-                suffix = ("\n\n" if assistant_text else "") + note
-                assistant_text += suffix
-                append_segment("text", suffix)
-            update_pending()
-            for message in reversed(session.get("messages", [])):
-                if isinstance(message, dict) and message.get("role") == "assistant" and message.get("pending"):
-                    message["segments"] = finalize_transcript_segments(message.get("segments"))
-                    message["updated_at"] = now_ts()
-                    message.pop("thinking", None)
-                    message.pop("pending", None)
-                    if status == "cancelled":
-                        message["cancelled"] = True
-                    elif status == "failed":
-                        message["error"] = note
-                    break
-            if plan_touched:
-                finalize_plan_for_terminal(session_id, status, active_plan_run_id)
-            session["last_run_status"] = status
-            session["unread"] = True
-            session["updated"] = now_ts()
-            sessions[session_id] = session
-            save_sessions_to_disk()
-
-        save_progress(force=True)
-        yield {
-            "type": "assistant_start",
-            "created_at": session["messages"][-1]["created_at"],
-            **({"reasoning_preference": preference, "reasoning_effort": effective_effort} if local else {}),
-            **({"speaker": speaker} if speaker else {}),
-            "mode": MODE_VINIPER,
-            "engine": "harness-runtime",
-            "model": selected_model,
-        }
-        try:
-            if not offline_demo:
-                cfg = await asyncio.to_thread(provider_config, model, MODE_VINIPER)
-                notice = await asyncio.to_thread(local_model_notice, cfg["base_url"], cfg["model"])
-                if notice:
-                    raise RuntimeError(notice["message"])
-            if not offline_demo and not cfg.get("api_key"):
-                raise RuntimeError("请先在 Viniper 的“连接与模型”中保存 API key，再发送任务。")
-            user_text = display_prompt or ("继续推进当前目标。" if suppress_user_message else prompt)
-            planning = session.get("task_mode") == "plan"
-            preflight = getattr(self.application_port, "needs_workspace_snapshot", None)
-            if preflight and not await preflight(user_text, document_context, planning):
-                watched_file_roots = []
-            if watched_file_roots:
-                before_file_state, before_file_text = await asyncio.to_thread(snapshot_workspace, watched_file_roots)
-            event_stream = self.application_port.stream(
-                session_id=session_id,
-                prompt=runtime_prompt,
-                document_context=document_context,
-                user_text=user_text,
-                model=provider_model,
-                workdir=str(workdir),
-                permission_mode=harness_permission_mode(selected_permission_mode),
-                provider_id="demo" if offline_demo else cfg.get("provider"),
-                base_url="" if offline_demo else cfg.get("base_url", ""),
-                host_secret_value="" if offline_demo else cfg.get("api_key", ""),
-                memory_enabled=bool(load_app_settings().get("runtime", {}).get("memory_enabled", True)),
-                reasoning=effective_effort,
-                planning=planning,
-                **({"host_instructions": host_instructions} if supports_host_instructions else {}),
-                **({"room_transcript": True, "room_history": room_history if local else None} if speaker else {}),
-            )
-            async for envelope in event_stream:
-                if envelope.get("type") == "runtime.finalization_timeout":
-                    raise RuntimeError("Provider 工具续轮未产生可见终答；本轮可安全重试。")
-                if envelope.get("type") != "provider.event":
-                    continue
-                event = envelope.get("event")
-                if not isinstance(event, dict):
-                    continue
-                event_type = str(event.get("type") or "")
-                if event_type == "steering":
-                    receipt = event.get("receipt", {})
-                    if receipt.get("kind") == "steer" and receipt.get("status") == "queued":
-                        update_pending(force=True)
-                        guidance = {"role": "user", "content": str(receipt.get("payload") or ""),
-                                    "guidance": True, "guidance_id": receipt["id"], "created_at": now_ts()}
-                        session["messages"].append(guidance)
-                        save_sessions_to_disk()
-                        event = {**event, "user_message": copy.deepcopy(guidance)}
-                    elif receipt.get("status") == "delivered" and event.get("start_new_message"):
-                        finish_thinking()
-                        update_pending(force=True)
-                        previous = next(item for item in reversed(session["messages"])
-                                        if item.get("role") == "assistant" and item.get("pending"))
-                        previous.pop("pending", None)
-                        previous.pop("planned", None)
-                        previous["steered"] = True
-                        previous["segments"] = finalize_transcript_segments(previous.get("segments"))
-                        assistant_text = ""
-                        thinking_text = ""
-                        segments = []
-                        thinking_elapsed_total = 0.0
-                        message_started = time.monotonic()
-                        save_progress(force=True)
-                        event = {**event, "previous_message": copy.deepcopy(previous),
-                                 "message": copy.deepcopy(session["messages"][-1])}
-                    yield event
-                    continue
-                if event_type == "working_status":
-                    yield event
-                    continue
-                if event_type == "context_budget":
-                    yield {"type": "usage", "usage": record_local_context_budget(session_id, event, selected_model)}
-                    continue
-                usage_event = event
-                if event_type == "turn_usage" and isinstance(event.get("turn_usage"), dict):
-                    usage_event = {"usage": event["turn_usage"], "source": event.get("source")}
-                usage = provider_usage_snapshot(usage_event)
-                if usage:
-                    turn_usage.update(usage)
-                    daily_usage_ledger().record_event(usage_run_id, session_id, usage_event, mode=MODE_VINIPER)
-                    update_pending()
-                    yield {"type": "turn_usage", "turn_usage": copy.deepcopy(turn_usage)}
-                if event_type == "turn_usage":
-                    continue
-                if event_type == "context_compacted":
-                    notice = {"type": "context_compacted", "content": str(event.get("content") or "上下文已整理，原始会话保留。")}
-                    segments.append(notice)
-                    update_pending(force=True)
-                    yield notice
-                    continue
-                if event_type == "plan":
-                    raw_steps = event.get("steps") if isinstance(event.get("steps"), list) else []
-                    event_run_id = str(event.get("run_id") or "")
-                    plan_event = {
-                        "type": "plan",
-                        "session_id": session_id,
-                        "run_id": event_run_id,
-                        "explanation": clean_stream_text(str(event.get("explanation") or "")),
-                        "steps": copy.deepcopy(raw_steps),
-                        "current": max(0, int(event.get("current") or 0)),
-                        "total": len(raw_steps),
-                    }
-                    persisted_plan = persist_runtime_plan_event(
-                        session_id,
-                        raw_steps,
-                        source="runtime.plan",
-                        run_id=event_run_id,
-                        explanation=plan_event["explanation"],
-                    )
-                    if persisted_plan is not None:
-                        plan_touched = True
-                        active_plan_run_id = event_run_id or active_plan_run_id
-                        plan_event.update({
-                            "steps": copy.deepcopy(persisted_plan["steps"]),
-                            "current": persisted_plan["current"],
-                            "total": persisted_plan["total"],
-                        })
-                    plan_segment = {**plan_event, "type": "plan_timeline"}
-                    existing_index = next(
-                        (
-                            index for index in range(len(segments) - 1, -1, -1)
-                            if segments[index].get("type") == "plan_timeline"
-                            and str(segments[index].get("run_id") or "") == plan_event["run_id"]
-                        ),
-                        -1,
-                    )
-                    if existing_index >= 0:
-                        segments[existing_index] = plan_segment
-                    else:
-                        segments.append(plan_segment)
-                    update_pending()
-                    yield plan_event
-                    continue
-                if event_type == "turn_diff":
-                    turn_diff = event.get("turn_diff") if isinstance(event.get("turn_diff"), dict) else {}
-                    diff_event = {
-                        "type": "turn_diff",
-                        "run_id": str(event.get("run_id") or ""),
-                        "turn_id": str(event.get("turn_id") or event.get("run_id") or ""),
-                        "turn_diff": copy.deepcopy(turn_diff),
-                    }
-                    diff_segment = copy.deepcopy(diff_event)
-                    existing_index = next(
-                        (
-                            index for index in range(len(segments) - 1, -1, -1)
-                            if segments[index].get("type") == "turn_diff"
-                            and str(segments[index].get("run_id") or "") == diff_event["run_id"]
-                        ),
-                        -1,
-                    )
-                    if existing_index >= 0:
-                        segments[existing_index] = diff_segment
-                    else:
-                        segments.append(diff_segment)
-                    update_pending()
-                    yield diff_event
-                    continue
-                if event_type == "content_block_start":
-                    block = event.get("content_block") if isinstance(event.get("content_block"), dict) else {}
-                    if block.get("type") == "thinking" and not thinking_started:
-                        current_thinking_activity_id = str(event.get("activity_id") or "")
-                        if current_thinking_activity_id in completed_thinking_activity_ids:
-                            continue
-                        begin_thinking()
-                        yield {"type": "thinking_start", "elapsed": 0}
-                    continue
-                if event_type == "content_block_delta":
-                    delta = event.get("delta") if isinstance(event.get("delta"), dict) else {}
-                    delta_type = str(delta.get("type") or "")
-                    if delta_type == "thinking_delta":
-                        activity_id = str(event.get("activity_id") or current_thinking_activity_id or "")
-                        if activity_id and activity_id in completed_thinking_activity_ids:
-                            # Some Harness providers replay the final
-                            # reasoning delta after a tool result. The same
-                            # activity was already rendered before the tool;
-                            # dropping the replay prevents a duplicate panel.
-                            continue
-                        text = clean_stream_text(str(delta.get("thinking") or ""))
-                        if text:
-                            if not thinking_started:
-                                begin_thinking()
-                                yield {"type": "thinking_start", "elapsed": 0}
-                            thinking_text += text
-                            append_segment("thinking", text)
-                            update_pending()
-                            yield {"type": "thinking_delta", "content": text, "elapsed": max(0, round(time.monotonic() - started))}
-                    elif delta_type == "text_delta":
-                        text = clean_stream_text(str(delta.get("text") or ""))
-                        if text:
-                            if thinking_started:
-                                yield {"type": "thinking_complete", "elapsed": finish_thinking()}
-                            assistant_text += text
-                            append_segment("text", text)
-                            update_pending()
-                            yield {"type": "text", "content": text}
-                    continue
-                if event_type == "thinking_complete":
-                    activity_id = str(event.get("activity_id") or current_thinking_activity_id or "")
-                    if activity_id:
-                        completed_thinking_activity_ids.add(activity_id)
-                    if thinking_started:
-                        yield {"type": "thinking_complete", "elapsed": finish_thinking()}
-                    continue
-                if event_type == "tool_start":
-                    if event.get("read_only") is not True:
-                        may_have_written = True
-                    tool_name = str(event.get("tool_name") or event.get("name") or "工具")
-                    call_id = str(event.get("call_id") or event.get("tool_id") or "")
-                    tool_content = clean_stream_text(str(event.get("content") or tool_name))
-                    tool_input = event.get("input") if isinstance(event.get("input"), dict) else {}
-                    plan_snapshot = update_plan_from_tool_event(
-                        session_id,
-                        tool_name,
-                        tool_input,
-                        str(event.get("run_id") or ""),
-                    )
-                    if plan_snapshot is not None:
-                        plan_touched = True
-                        active_plan_run_id = str(plan_snapshot.get("run_id") or active_plan_run_id)
-                        yield {"type": "plan", **plan_snapshot}
-                    segments.append({
-                        "type": "tool_start",
-                        "tool_name": tool_name,
-                        "name": tool_name,
-                        "call_id": call_id,
-                        "tool_id": call_id,
-                        "content": tool_content,
-                        "status": str(event.get("status") or "running"),
-                        "input": copy.deepcopy(tool_input),
-                    })
-                    update_pending(force=True)
-                    yield {
-                        "type": "tool_start",
-                        "tool_name": tool_name,
-                        "call_id": call_id,
-                        "run_id": str(event.get("run_id") or ""),
-                        "content": tool_content,
-                        "status": str(event.get("status") or "running"),
-                        "input": copy.deepcopy(tool_input),
-                    }
-                    continue
-                if event_type == "tool_result":
-                    projected_tool_result = project_tool_result_stream_event(event)
-                    segments.append({
-                        **projected_tool_result,
-                        "name": projected_tool_result["tool_name"],
-                        "tool_id": projected_tool_result["call_id"],
-                    })
-                    update_pending(force=True)
-                    yield projected_tool_result
-                    continue
-                if event_type == "permission_request":
-                    # Harness approvals are resolved through the Application
-                    # Port, keyed by the current session/call.  Do not route
-                    # this Viniper event through Claude's CLI interaction
-                    # broker.
-                    yield {
-                        "type": "permission_request",
-                        "request_id": str(event.get("call_id") or ""),
-                        "call_id": str(event.get("call_id") or ""),
-                        "run_id": str(event.get("run_id") or ""),
-                        "session_id": session_id,
-                        "owner": "viniper",
-                        "tool_name": str(event.get("tool_name") or "工具"),
-                        "content": clean_stream_text(str(event.get("content") or "需要权限")),
-                        "allowed_actions": ["deny", "allow_once", "allow_always"],
-                        "status": "waiting",
-                    }
-                    continue
-                if event_type == "permission_resolved":
-                    yield {
-                        "type": "permission_resolved",
-                        "request_id": str(event.get("call_id") or ""),
-                        "call_id": str(event.get("call_id") or ""),
-                        "run_id": str(event.get("run_id") or ""),
-                        "session_id": session_id,
-                        "owner": "viniper",
-                        "decision": str(event.get("decision") or "reject"),
-                        "content": clean_stream_text(str(event.get("content") or "权限已处理")),
-                    }
-                    continue
-                if event_type == "runtime_warning":
-                    warning = clean_stream_text(str(event.get("content") or "运行附加操作未完成。"))
-                    text = ("\n\n" if assistant_text else "") + f"提示：{warning}"
-                    if thinking_started:
-                        yield {"type": "thinking_complete", "elapsed": finish_thinking()}
-                    assistant_text += text
-                    append_segment("text", text)
-                    update_pending(force=True)
-                    yield {"type": "text", "content": text}
-                    continue
-                if event_type == "runtime_error":
-                    raise RuntimeError(str(event.get("content") or "Harness AgentRuntime failed"))
-                if event_type == "runtime_cancelled":
-                    raise asyncio.CancelledError()
-                if event_type == "interrupt_acknowledged":
-                    yield {
-                        "type": "interrupt_acknowledged",
-                        "run_id": str(event.get("run_id") or ""),
-                        "status": str(event.get("status") or "acknowledged"),
-                        "requested_at": event.get("requested_at"),
-                        "acknowledged_at": event.get("acknowledged_at"),
-                    }
-                    continue
-                if event_type in {"thinking", "thinking_delta"}:
-                    text = clean_stream_text(str(event.get("content") or event.get("thinking") or ""))
-                    if text:
-                        if not thinking_started:
-                            begin_thinking()
-                            yield {"type": "thinking_start", "elapsed": 0}
-                        thinking_text += text
-                        append_segment("thinking", text)
-                        update_pending()
-                        yield {"type": "thinking_delta", "content": text, "elapsed": max(0, round(time.monotonic() - started))}
-                    continue
-                if event_type in {"text", "text_delta"}:
-                    text = clean_stream_text(str(event.get("content") or event.get("text") or ""))
-                    if text:
-                        if thinking_started:
-                            yield {"type": "thinking_complete", "elapsed": finish_thinking()}
-                        assistant_text += text
-                        append_segment("text", text)
-                        update_pending()
-                        yield {"type": "text", "content": text}
-                    continue
-                if event_type == "message_stop" and thinking_started:
-                    yield {"type": "thinking_complete", "elapsed": finish_thinking()}
-
-            if thinking_started:
-                yield {"type": "thinking_complete", "elapsed": finish_thinking()}
-            await close_owned_stream()
-            if may_have_written and captured_file_changes is None:
-                await asyncio.to_thread(capture_file_changes)
-            issue = inconsistent_equality(assistant_text) if verify_final_math else verify_structured_math_check(assistant_text)
-            note = "定稿算式未通过核算。" + issue if issue else ""
-            finalize_assistant("failed" if issue else "completed", note)
-            if issue:
-                yield {"type":"text", "content":"\n\n" + note}
-            for artifact in capture_file_changes():
-                yield artifact
-            done = {"type": "done"}
-            if issue:
-                done["arithmetic_issue"] = issue
-            if turn_usage:
-                done["turn_usage"] = copy.deepcopy(turn_usage)
-            if thinking_elapsed_seconds() > 0:
-                done["thinking_elapsed_seconds"] = thinking_elapsed_seconds()
-            yield done
-        except asyncio.CancelledError:
-            await close_owned_stream()
-            if may_have_written and captured_file_changes is None:
-                await asyncio.to_thread(capture_file_changes)
-            note = ("已发送停止请求。" + stop_warning if stop_warning
-                    else "本轮已停止；已完成的文件修改已保留。")
-            finalize_assistant("cancelled", note)
-            if stop_warning:
-                yield {"type": "text", "content": note}
-            raise
-        except Exception as exc:
-            await close_owned_stream()
-            if may_have_written and captured_file_changes is None:
-                await asyncio.to_thread(capture_file_changes)
-            note = f"Viniper 运行失败：{exc}"
-            if stop_warning:
-                note += "\n\n" + stop_warning
-            finalize_assistant("failed", note)
-            for artifact in capture_file_changes():
-                yield artifact
-            yield {"type": "error", "content": note}
-            done = {"type": "done"}
-            if turn_usage:
-                done["turn_usage"] = copy.deepcopy(turn_usage)
-            if thinking_elapsed_seconds() > 0:
-                done["thinking_elapsed_seconds"] = thinking_elapsed_seconds()
-            yield done
-        finally:
-            daily_usage_ledger().flush()
-            await close_owned_stream()
+        super().__init__(application_port, host=_SERVER_TURN_HOST)
 
 
-VINIPER_TRANSPORT = HarnessRuntimeTransport(application_port=HarnessApplicationPort())
+VINIPER_TRANSPORT = HarnessRuntimeTransport(application_port=HarnessApplicationPort(
+    runtime_data_root=HARNESS_STORAGE_PARENT, project_private_roots=project_private_roots(),
+))
 _goal_service: GoalService | None = None
 
 def goal_service() -> GoalService:
@@ -3963,26 +2256,15 @@ def goal_service() -> GoalService:
     if _goal_service is None:
         _goal_service = GoalService(port=VINIPER_TRANSPORT.application_port,
             coordinator=agent_run_coordinator(), stream=stream_viniper_with_queue,
-            session=safe_session, save_sessions=save_sessions_to_disk, legacy=goals)
+            session=safe_session, save_sessions=save_sessions_to_disk, attachments=attachment_store.goals,
+            load_legacy=lambda: load_legacy_goals(GOALS_FILE, lambda value: allowed_model(value, MODE_VINIPER),
+                                                  lambda value: allowed_permission_mode(value, MODE_VINIPER), APP_TITLE))
     return _goal_service
 
 
 def workstation_loopback_mcp_endpoint() -> str:
     port = int(env_value("VINIPER_UI_PORT", "17373"))
     return f"http://127.0.0.1:{port}/api/harness/mcp"
-
-
-def local_model_runner_status() -> dict[str, Any]:
-    runners = [
-        {"id": "ollama", "installed": bool(shutil.which("ollama")), "default_endpoint": "http://127.0.0.1:11434"},
-        {"id": "lm-studio", "installed": bool(shutil.which("lmstudio")), "default_endpoint": "http://127.0.0.1:1234"},
-    ]
-    available = any(item["installed"] for item in runners)
-    return {
-        "available": available,
-        "runners": runners,
-        "reason": "" if available else "未检测到 Ollama 或 LM Studio；请先由用户安装并启动一个 loopback runner。",
-    }
 
 
 async def sync_harness_host_configuration() -> dict[str, Any]:
@@ -4007,7 +2289,7 @@ async def sync_harness_host_configuration() -> dict[str, Any]:
 async def stream_conversation(session_id: str, user_msg: str, is_guidance: bool = False,
     model: str | None = None, permission_mode: str | None = None,
     attachments: list[dict[str, Any]] | None = None, suppress_user_message: bool = False,
-    accepted_turn_id: str = "", display_prompt: str | None = None):
+    queue_item_id: str = "", display_prompt: str | None = None, admitted_message=None):
     session = safe_session(session_id)
     require_canonical_mode(session.get("mode"))
     lock = session_lock(session_id)
@@ -4016,15 +2298,19 @@ async def stream_conversation(session_id: str, user_msg: str, is_guidance: bool 
         _viniper_tasks[session_id] = task
         _active_runs[session_id] = {"kind": MODE_VINIPER, "task": task, "started": now_ts(), "cancel_requested": False}
         try:
+            if admitted_message:
+                direct_turns.publish(session_id, admitted_message, attachments)
             if session.get("discussion") and session.get("task_mode", "execute") == "execute" and not suppress_user_message:
                 members = checked_room_members(room_members(session, model))
-                stream = discussion_events(VINIPER_TRANSPORT, session, session_id, user_msg, members, permission_mode, attachments)
+                stream = discussion_events(VINIPER_TRANSPORT, session, session_id, user_msg, members, permission_mode, attachments, queue_item_id=queue_item_id, first_message_saved=admitted_message is not None)
             else:
                 stream = VINIPER_TRANSPORT.stream(session_id, user_msg, model, permission_mode, attachments,
-                    suppress_user_message=suppress_user_message, display_prompt=display_prompt)
+                    suppress_user_message=suppress_user_message or admitted_message is not None,
+                    display_prompt=admitted_message["content"] if admitted_message else display_prompt,
+                    **({"queue_item_id": queue_item_id} if queue_item_id else {}))
             try:
                 async for event in stream:
-                    yield sse(event)
+                    yield event
             finally:
                 await stream.aclose()
         finally:
@@ -4032,210 +2318,10 @@ async def stream_conversation(session_id: str, user_msg: str, is_guidance: bool 
             _active_runs.pop(session_id, None)
 
 
-async def stream_viniper_with_queue(
-    session_id: str,
-    user_msg: str,
-    is_guidance: bool = False,
-    model: str | None = None,
-    permission_mode: str | None = None,
-    attachments: list[dict[str, Any]] | None = None,
-    accepted_turn_id: str = "",
-    suppress_user_message: bool = False, display_prompt: str | None = None,
-):
-    """Drain the Viniper-owned FIFO without sharing Claude's transport/state."""
-    current_message = user_msg
-    current_model = model
-    current_permission = permission_mode
-    current_attachments = attachments or []
-    current_guidance = is_guidance
-    current_accepted_turn_id = str(accepted_turn_id or "")
-    queued_item: dict[str, Any] | None = None
-    try:
-        while True:
-            saw_done = False
-            saw_error = False
-            runtime_started = False
-            queue_removed = False
-            async for chunk in stream_conversation(
-                session_id,
-                current_message,
-                current_guidance,
-                current_model,
-                current_permission,
-                current_attachments,
-                accepted_turn_id=current_accepted_turn_id,
-                suppress_user_message=suppress_user_message, display_prompt=display_prompt,
-            ):
-                for payload in sse_payloads(chunk):
-                    event_type = str(payload.get("type") or "")
-                    if event_type in {"assistant_start", "runtime_started"}:
-                        runtime_started = True
-                        if queued_item is not None and not queue_removed:
-                            try:
-                                agent_queue_store().mark_started(session_id, str(queued_item.get("id") or ""))
-                            except KeyError:
-                                pass
-                            yield sse({
-                                "type": "queue_removed",
-                                "session_id": session_id,
-                                "item_id": str(queued_item.get("id") or ""),
-                            })
-                            queue_removed = True
-                    elif event_type == "error":
-                        saw_error = True
-                    elif event_type == "done":
-                        saw_done = True
-                yield chunk
-
-            current_accepted_turn_id = ""
-            if queued_item is not None and not runtime_started:
-                agent_queue_store().pause_dispatch(session_id, str(queued_item.get("id") or ""))
-            run_status = str(safe_session(session_id).get("last_run_status") or "")
-            if not saw_done or saw_error or run_status != "completed":
-                break
-            token = agent_queue_store().authorize_drain(session_id, str(uuid.uuid4()), "done")
-            if not token:
-                break
-            queued_item = agent_queue_store().claim_authorized(session_id, token)
-            if queued_item is None:
-                break
-            yield sse({
-                "type": "queue_dispatch",
-                "session_id": session_id,
-                "item": {
-                    key: copy.deepcopy(queued_item.get(key))
-                    for key in ("id", "text", "attachments", "model", "permission_mode", "mode", "status", "created_at")
-                },
-            })
-            current_message = str(queued_item.get("text") or "")
-            current_model = str(queued_item.get("model") or current_model or "")
-            current_permission = str(queued_item.get("permission_mode") or current_permission or "")
-            current_attachments = copy.deepcopy(queued_item.get("attachments") or [])
-            suppress_user_message = False
-            display_prompt = None
-            current_guidance = False
-    finally:
-        agent_queue_store().pause_pending(session_id)
-
-
-def list_skill_files(mode: str = MODE_VINIPER, workdir: str = "") -> list[Path]:
-    files: list[Path] = []
-    seen: set[str] = set()
-    commands: set[str] = set()
-    for directory in unique_skill_dirs(mode, workdir):
-        if not directory.exists():
-            continue
-        candidates = sorted(
-            [
-                *(p for p in directory.iterdir() if p.is_file() and p.suffix.lower() == ".md"),
-                *(p for p in directory.glob("*/SKILL.md") if p.is_file()),
-            ],
-            key=lambda item: str(item).lower(),
-        )
-        for path in candidates:
-            try:
-                key = str(path.resolve())
-            except Exception:
-                key = str(path)
-            command = skill_name_from_path(path).casefold()
-            if key in seen or command in commands:
-                continue
-            seen.add(key)
-            commands.add(command)
-            files.append(path)
-    return files
-
-
-def skill_metadata(content: str) -> dict[str, str]:
-    metadata: dict[str, str] = {}
-    in_frontmatter = False
-    delimiter_count = 0
-    for raw in content.splitlines():
-        line = raw.strip()
-        if line == "---":
-            delimiter_count += 1
-            if delimiter_count == 1:
-                in_frontmatter = True
-                continue
-            break
-        if not in_frontmatter or ":" not in line:
-            continue
-        key, value = line.split(":", 1)
-        key = key.strip()
-        if key in {"name", "description"}:
-            raw_value = value.strip()
-            if raw_value.startswith('"'):
-                try:
-                    decoded = json.loads(raw_value)
-                    if isinstance(decoded, str):
-                        metadata[key] = decoded
-                        continue
-                except ValueError:
-                    pass
-            metadata[key] = raw_value.strip("\"'")
-    return metadata
-
-
-def get_skills(mode: str = MODE_VINIPER, workdir: str = "", *, refresh: bool = False) -> list[dict[str, str]]:
-    selected_mode = normalize_provider_mode(mode)
-    cache_key = f"{selected_mode}:{workdir}" if workdir else selected_mode
-    cache = _skills_cache.setdefault(cache_key, {"time": 0.0, "items": []})
-    now = time.time()
-    if not refresh and now - float(cache["time"]) < 30:
-        return cache["items"]
-
-    skills: list[dict[str, str]] = []
-    for path in list_skill_files(selected_mode, workdir):
-        record_id = skill_id_from_path(path, selected_mode, workdir)
-        source, _root = skill_source_for_path(path, selected_mode, workdir)
-        name = skill_name_from_path(path)
-        category = source
-        title = name
-        desc = ""
-        content = path.read_text(encoding="utf-8", errors="replace")
-        metadata = skill_metadata(content)
-        # Claude Code derives the slash command from the official skill
-        # directory name. Underscores are part of that stable identity.
-        command = name
-        if metadata.get("name"):
-            title = metadata["name"]
-        if metadata.get("description"):
-            desc = metadata["description"][:180]
-        # Frontmatter `name` is the display title for personal/project skills;
-        # the first H1 is only a fallback when that field is absent.
-        found_title = bool(metadata.get("name"))
-        for raw in content.splitlines():
-            line = raw.strip()
-            if line.startswith("# ") and not found_title:
-                title = line[2:].strip()
-                found_title = True
-            elif not desc and line and not line.startswith("#") and not line.startswith("---"):
-                desc = line[:120]
-                break
-        record = {
-                "id": record_id,
-                "filename": path.name,
-                "slug": name,
-                "name": title,
-                "command": command,
-                "category": category,
-                "description": desc,
-                "path": skill_display_path(path, selected_mode, workdir),
-                "source": source,
-                "mode": selected_mode,
-                "absolute_path": str(path),
-            }
-        record.update(localized_skill_fields(record))
-        record["availability"] = {
-            "state": "available",
-            "label": "Claude 原生" if selected_mode == MODE_CLAUDE else "Viniper Harness",
-            "detail": "独立来源；不会同步到另一引擎。",
-        }
-        skills.append(record)
-
-    cache["time"] = now
-    cache["items"] = skills
-    return skills
+stream_viniper_with_queue = partial(
+    stream_queued_conversation, queue=agent_queue_store, stream=stream_conversation,
+    is_completed=lambda sid: safe_session(sid).get("last_run_status") == "completed",
+)
 
 
 @app.get("/")
@@ -4262,13 +2348,13 @@ async def favicon():
 
 @app.get("/api/attachments/{session_id}/{filename}")
 async def attachment_file(session_id: str, filename: str):
-    safe_id = safe_attachment_filename(session_id)
-    if filename in ("", ".", "..") or filename != Path(filename).name or "\\" in filename:
-        raise HTTPException(status_code=404, detail="attachment not found")
-    # This is the stored path component, including its generated unique prefix.
-    target = (ATTACHMENTS_DIR / safe_id / filename).resolve()
-    root = (ATTACHMENTS_DIR / safe_id).resolve()
-    if root not in target.parents or not target.exists() or not target.is_file():
+    if attachment_store.goals.has_pending(filename):
+        await goal_service().initialize()
+    if attachment_store.queue.has_pending(filename):
+        agent_queue_store().list(session_id)
+    direct_turns.recover(filename)
+    target = attachment_store.resolve(session_id, filename)
+    if target is None:
         raise HTTPException(status_code=404, detail="attachment not found")
     return FileResponse(target)
 
@@ -4276,12 +2362,18 @@ async def attachment_file(session_id: str, filename: str):
 @app.get("/api/diagnostics")
 async def diagnostics():
     cfg = provider_config(mode=MODE_VINIPER, resolve_secret=False)
-    snapshot = await VINIPER_TRANSPORT.application_port.control("capabilities.snapshot")
-    return {"ok": True, "checks": [
+    await VINIPER_TRANSPORT.application_port.control("capabilities.snapshot")
+    checks = [
         {"ok": True, "label": "应用服务", "detail": f"Viniper {APP_VERSION}"},
         {"ok": True, "label": "Harness Runtime", "detail": "Application Port 已响应"},
-        {"ok": bool(cfg.get("model")), "label": "模型配置", "detail": cfg.get("model", "未配置")},
-        {"ok": True, "label": "检查范围", "detail": "本次检查未调用模型，实际推理以会话运行结果为准。"}]}
+        {"ok": bool(cfg.get("model")), "label": "模型配置", "detail": cfg.get("model") or "未配置"},
+        {"ok": True, "label": "检查范围", "detail": "本次检查未调用模型，实际推理以会话运行结果为准。"}]
+    return {"ok": all(check["ok"] for check in checks), "checks": checks}
+
+
+@app.get("/api/diagnostics/report")
+async def diagnostic_report():
+    return LocalDiagnosticReport(VINIPER_TRANSPORT.application_port)
 
 
 @app.get("/api/status")
@@ -4298,6 +2390,8 @@ async def status(mode: str = Query(default=MODE_VINIPER), session_id: str | None
             "local_agent": local_agent_contract(cfg["base_url"]), "settings": settings,
             "model_notice": local_model_notice(cfg["base_url"], cfg["model"]),
             "permission_mode": base["permission_mode"], "permission_modes": base["permission_modes"],
+            "attachment_limits": {"per_file_bytes": attachment_store.per_file_limit,
+                                  "total_bytes": attachment_store.batch_limit},
             "engine": "harness-runtime", "data_dir": str(DATA_DIR),
             "features": {"planning": True, "goals": True, "steering": True, "skills": True}}
 
@@ -4362,7 +2456,11 @@ async def update_agent_instructions(request: Request):
         raise HTTPException(status_code=400, detail="content must be a string")
     selected_mode = require_canonical_mode(body.get("mode"))
     try:
-        snapshot = agent_instructions_store(selected_mode).write(body["content"])
+        if "original" in body and not isinstance(body["original"], str):
+            raise HTTPException(status_code=400, detail="original must be a string")
+        snapshot = agent_instructions_store(selected_mode).write(body["content"], original=body.get("original"))
+    except InstructionConflict as exc:
+        return JSONResponse({"detail": str(exc), "current_content": exc.current}, status_code=409)
     except OSError as exc:
         raise HTTPException(status_code=500, detail="保存 AGENT.md 失败；原内容已保留。") from exc
     return {"ok": True, "mode": selected_mode, "owner": "harness-instructions" if selected_mode == MODE_VINIPER else "claude-code-native-prompt", **snapshot.as_dict()}
@@ -4374,33 +2472,41 @@ async def update_settings(request: Request):
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="settings body must be an object")
 
-    current = load_app_settings()
     incoming = body.get("settings") if isinstance(body.get("settings"), dict) else body
     selected_mode = require_canonical_mode(body.get("mode") or incoming.get("_mode") or MODE_VINIPER)
-    merged = merge_dict(current, incoming)
 
-    # Provider credentials are never persisted by the Python API.  The
-    # selected mode owns only its structured non-secret fields; the Electron
-    # host IPC writes the encrypted value into the mode-specific vault ref.
-    incoming_provider = incoming.get("provider") if isinstance(incoming.get("provider"), dict) else {}
-    providers = merged.setdefault("providers", {})
-    existing_provider = current.get("providers", {}).get(selected_mode, {})
-    if incoming_provider:
-        provider_update = dict(incoming_provider)
-        provider_update.pop("api_key", None)
-        provider_update.pop("clear_api_key", None)
-        if "models" not in provider_update and provider_update.get("model") and provider_update["model"] != existing_provider.get("model"):
-            models = copy.deepcopy(existing_provider.get("models") or [])
-            if provider_update["model"] not in {item.get("id") for item in models if isinstance(item, dict)}:
-                models.append({"id": provider_update["model"], "label": provider_update["model"]})
-            provider_update["models"] = models
-        providers[selected_mode] = merge_dict(existing_provider, provider_update)
-    merged["provider"] = copy.deepcopy(providers.get(MODE_VINIPER, current.get("provider", {})))
+    with _app_settings_lock:
+        current = load_app_settings()
+        merged = merge_dict(current, incoming)
+        if "service_models" in incoming and isinstance(incoming["service_models"], dict):
+            merged["service_models"] = registered_service_models(incoming["service_models"], MODEL_SERVICES)
+        else:
+            merged["service_models"] = copy.deepcopy(current.get("service_models", {}))
 
-    save_app_settings(merged)
+        # Provider credentials are never persisted by the Python API.  The
+        # selected mode owns only its structured non-secret fields; the Electron
+        # host IPC writes the encrypted value into the mode-specific vault ref.
+        incoming_provider = incoming.get("provider") if isinstance(incoming.get("provider"), dict) else {}
+        providers = merged.setdefault("providers", {})
+        existing_provider = current.get("providers", {}).get(selected_mode, {})
+        if incoming_provider:
+            provider_update = dict(incoming_provider)
+            provider_update.pop("api_key", None)
+            provider_update.pop("clear_api_key", None)
+            if "models" not in provider_update and provider_update.get("model") and provider_update["model"] != existing_provider.get("model"):
+                models = copy.deepcopy(existing_provider.get("models") or [])
+                if provider_update["model"] not in {item.get("id") for item in models if isinstance(item, dict)}:
+                    models.append({"id": provider_update["model"], "label": provider_update["model"]})
+                provider_update["models"] = models
+            providers[selected_mode] = merge_dict(existing_provider, provider_update)
+        merged["provider"] = copy.deepcopy(providers.get(MODE_VINIPER, current.get("provider", {})))
+
+        save_app_settings(merged)
+        saved_settings = load_app_settings()
+
     return {
         "ok": True,
-        "settings": public_settings(load_app_settings(), selected_mode),
+        "settings": public_settings(saved_settings, selected_mode),
         "models": effective_model_options(selected_mode),
         "permission_modes": permission_mode_descriptors(selected_mode),
     }
@@ -4411,82 +2517,25 @@ async def save_model_service(service_id: str, request: Request):
     if service_id not in MODEL_SERVICES:
         raise HTTPException(400, "未知模型服务")
     body = await request.json()
-    models = body.get("models") if isinstance(body, dict) else None
-    if not isinstance(models, list) or len(models) > 80 or any(
-            not isinstance(m, str) or not re.fullmatch(r"[^\s:]{1,180}", m) for m in models):
-        raise HTTPException(400, "请填写有效的模型 ID，每行一个")
-    settings = load_app_settings()
-    directory = settings.setdefault("service_models", {})
-    if models:
-        directory[service_id] = list(dict.fromkeys(models))
-    else:
-        directory.pop(service_id, None)
-    save_app_settings(settings)
-    return {"ok": True}
-
-
-@app.post("/api/provider/test")
-async def test_provider_connection(mode: str = Query(default=MODE_VINIPER)):
-    """Run one bounded Provider connectivity check without exposing secrets.
-
-    The renderer only receives a boolean/status summary.  The host-owned
-    secret is read inside this process and is never returned or logged.
-    """
-    selected_mode = require_canonical_mode(mode)
-    cfg = provider_config(mode=selected_mode)
-    if not cfg.get("api_key"):
-        return {"ok": True, "configured": False, "status": "not_configured", "mode": selected_mode}
-    if selected_mode == MODE_VINIPER:
-        configured = await sync_harness_host_configuration()
-        profile_id = str((configured.get("provider") or {}).get("profileId") or "")
-        result = await VINIPER_TRANSPORT.application_port.control(
-            "harness.operation", target="provider.test", args={"profile_id": profile_id}
-        )
-        return {
-            "ok": True,
-            "configured": True,
-            "status": "connected" if bool(result.get("connected")) else "ready",
-            "mode": selected_mode,
-            "provider": str(cfg.get("provider") or ""),
-            "model": provider_model_id(cfg.get("model")),
-            "endpoint": messages_url(cfg["base_url"]),
-            "model_count": len(result.get("models") or []),
-        }
-    payload = {
-        "model": provider_model_id(cfg.get("model")),
-        "max_tokens": 1,
-        "messages": [{"role": "user", "content": "ping"}],
-        "stream": False,
-    }
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "anthropic-version": "2023-06-01",
-    }
-    if str(cfg.get("api_key_env") or "ANTHROPIC_AUTH_TOKEN").upper() == "ANTHROPIC_AUTH_TOKEN":
-        headers["Authorization"] = f"Bearer {cfg['api_key']}"
-    else:
-        headers["x-api-key"] = cfg["api_key"]
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=3.0), trust_env=True) as client:
-            response = await client.post(messages_url(cfg["base_url"]), headers=headers, json=payload)
-        return {
-            "ok": True,
-            "configured": True,
-            "status": "reachable" if response.is_success else f"http_{response.status_code}",
-            "mode": selected_mode,
-            "provider": cfg["provider"],
-            "model": provider_model_id(cfg.get("model")),
-            "endpoint": messages_url(cfg["base_url"]),
-        }
-    except Exception as exc:
-        return {
-            "ok": True,
-            "configured": True,
-            "status": "error",
-            "mode": selected_mode,
-            "error_type": type(exc).__name__,
-        }
+    if not isinstance(body, dict):
+        raise HTTPException(400, "模型服务请求必须是对象")
+    with _app_settings_lock:
+        settings = load_app_settings()
+        directory = settings["service_models"]
+        current = directory.get(service_id, [])
+        try:
+            models = reconcile_service_models(current, body.get("models"), body.get("original", current))
+        except ServiceModelConflict as exc:
+            return JSONResponse({"detail": str(exc), "current": exc.current}, status_code=409)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if models != current:
+            if models:
+                directory[service_id] = models
+            else:
+                directory.pop(service_id, None)
+            save_app_settings(settings)
+    return {"ok": True, "models": models}
 
 
 @app.post("/api/harness/mcp")
@@ -4519,90 +2568,97 @@ async def workstation_loopback_mcp(request: Request):
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
 
-@app.get("/api/capabilities")
-async def capability_status(mode: str = Query(default=MODE_VINIPER), session_id: str = ""):
-    require_canonical_mode(mode)
-    reason = ""
-    try:
-        capabilities = await VINIPER_TRANSPORT.application_port.control("capabilities.snapshot")
-    except Exception as exc:
-        capabilities, reason = {}, str(exc)
-    result = {key: {"status": "available" if capabilities.get(key) else "unavailable"}
-              for key in ("mcp", "collaboration", "subagents")}
-    return {"ok": True, "mode": MODE_VINIPER, "engine": "harness-runtime", **result,
-        "status": "unavailable" if reason else "available", "reason": reason,
-        "summary": "Harness Application Port 暂不可用" if reason else "Harness Application Port 已就绪",
-        "planning": True, "goals": True, "steering": True}
-
-
-@app.get("/api/configuration-matrix")
-async def configuration_matrix(mode: str = Query(default=MODE_VINIPER)):
-    require_canonical_mode(mode)
-    return await capability_status(MODE_VINIPER)
-
-
 _schedule_host = None
+
+def schedule_execution_workdir(binding):
+    return str(binding or default_session_workdir())
+
+
+def schedule_route(sid, session):
+    model = session["model"]
+    cfg = provider_config(model, MODE_VINIPER)
+    return {"native_session_id": sid, "workdir": schedule_execution_workdir(session["workdir"]), "permission_mode": harness_permission_mode(session["permission_mode"]),
+            "model": model, "provider_id": cfg["provider"], "base_url": cfg["base_url"], "host_secret_value": cfg.get("api_key", "")}
+
 
 def schedule_host():
     global _schedule_host
     if _schedule_host is None:
-        _schedule_host = ScheduleHost(VINIPER_TRANSPORT.application_port, agent_run_coordinator(), stream_viniper_with_queue, sessions)
+        port = VINIPER_TRANSPORT.application_port
+        admissions = ScheduleAdmissions(port, sessions, lambda sid, row: session_store.commit_record(sessions, sid, row),
+            lambda sid: normalize_session(sid, {"name": next_session_name(MODE_VINIPER), "task_mode": "execute"}), schedule_route)
+        _schedule_host = ScheduleHost(port, agent_run_coordinator(), stream_viniper_with_queue, sessions, admissions=admissions)
     return _schedule_host
 
+
 @app.get("/api/schedules")
-async def list_schedules():
-    return {"schedules": await schedule_host().snapshot(), "error": schedule_host().last_error}
+async def list_schedules(history_for: str | None = None):
+    return await schedule_host().snapshot(history_for)
+
+
+def schedule_draft(body):
+    return {"title": str(body.get("title") or ""), "prompt": str(body.get("prompt") or ""),
+            "cron": str(body.get("cron") or ""), "time_zone": str(body.get("time_zone") or "Asia/Shanghai")}
+
 
 @app.post("/api/schedules")
 async def create_schedule(request: Request):
     body = await request.json()
-    sid = str(body.get("session_id") or uuid.uuid4().hex[:8])
-    existing = safe_session(sid) if body.get("session_id") else None
+    key = body.get("submission_id")
+    if key is not None and (not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{32}", key)):
+        raise HTTPException(status_code=400, detail="定时任务提交标识无效")
+    sid = str(body.get("session_id") or (f"routine-{key}" if key else uuid.uuid4().hex[:8]))
+    existing = safe_session(sid) if body.get("session_id") else sessions.get(sid)
     if existing is not None:
         require_canonical_mode(existing.get("mode"))
     previous = existing or {}
-    workdir = str(body.get("workdir") or previous.get("workdir") or default_session_workdir())
+    binding = body.get("workdir") or previous.get("workdir")
+    execution_workdir = schedule_execution_workdir(binding)
+    workdir = str(binding) if binding is not None else execution_workdir
     permission = require_permission_mode(body.get("permission_mode") or previous.get("permission_mode") or "ask", MODE_VINIPER)
     model = allowed_model(body.get("model") or previous.get("model"), MODE_VINIPER)
-    cfg = provider_config(model, MODE_VINIPER)
     try:
-        result = await VINIPER_TRANSPORT.application_port.control("scheduler.create", native_session_id=sid,
-            session={"native_session_id": sid, "workdir": workdir, "permission_mode": harness_permission_mode(permission),
-                     "model": model, "provider_id": cfg["provider"], "base_url": cfg["base_url"],
-                     "host_secret_value": cfg.get("api_key", "")},
-            title=str(body.get("title") or ""), prompt=str(body.get("prompt") or ""),
-            cron=str(body.get("cron") or ""), time_zone=str(body.get("time_zone") or "Asia/Shanghai"))
-    except RuntimeError as exc:
-        detail = "模型连接不可用，请先检查设置中的服务、模型和凭据。" if "provider/model unavailable" in str(exc) else str(exc)
-        raise HTTPException(status_code=400, detail=detail) from exc
-    session = existing if existing is not None else create_session_record(sid, workdir=workdir, permission_mode=permission)
-    session.update(workdir=workdir, permission_mode=permission, model=model)
-    save_sessions_to_disk()
-    return {"ok": True, **result}
+        result = await schedule_host().admissions.create(sid, key or uuid.uuid4().hex, schedule_draft(body),
+            {"model": model, "workdir": workdir, "permission_mode": permission}, execution_workdir=execution_workdir,
+            existing_required=bool(body.get("session_id")))
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="目标会话不存在") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if result.get("status") == "deleted":
+        raise HTTPException(status_code=409, detail="原定时任务已移除，请重新创建。")
+    payload = {"ok": True, "schedule": result}
+    return JSONResponse(payload, status_code=202) if result.get("status") in PENDING_STATES else payload
+
 
 @app.patch("/api/schedules/{schedule_id}")
 async def update_schedule(schedule_id: str, request: Request):
     body = await request.json()
-    if body.get("action") == "edit":
-        try:
-            return await VINIPER_TRANSPORT.application_port.control("scheduler.update", id=schedule_id,
-                title=str(body.get("title") or ""), prompt=str(body.get("prompt") or ""),
-                cron=str(body.get("cron") or ""), time_zone=str(body.get("time_zone") or "Asia/Shanghai"))
-        except RuntimeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if body.get("action") not in {"pause", "resume"}:
-        raise HTTPException(status_code=400, detail="未知定时任务操作")
-    return await VINIPER_TRANSPORT.application_port.control("scheduler.toggle", id=schedule_id, enabled=body["action"] == "resume")
+    try:
+        fields = schedule_draft(body)
+        if "original" in body:
+            fields["original"] = body["original"]
+        result = await schedule_host().change(schedule_id, body.get("action"), fields)
+        if result.get("conflict"):
+            raise HTTPException(status_code=409, detail="定时任务已更改，请返回详情核对后再编辑。")
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
 
 @app.delete("/api/schedules/{schedule_id}")
 async def delete_schedule(schedule_id: str):
-    return await VINIPER_TRANSPORT.application_port.control("scheduler.delete", id=schedule_id)
+    result = await schedule_host().change(schedule_id, "delete")
+    return JSONResponse(result, status_code=202) if result.get("removal_pending") else result
 
 
 @app.get("/api/goals")
 async def list_goals(session_id: str | None = None, mode: str = Query(default=MODE_VINIPER)):
     require_canonical_mode(mode)
-    return {"ok": True, "available": True, "goals": await goal_service().list(session_id)}
+    rows = await goal_service().list(session_id)
+    for row in rows:
+        row["session_available"] = row.get("session_id") in sessions
+    return {"ok": True, "available": True, "goals": rows}
 
 
 @app.post("/api/goals")
@@ -4619,13 +2675,10 @@ async def create_goal(request: Request):
     previous = sessions[sid].get("local_reasoning_preference") if local_agent_contract(cfg["base_url"], model) else sessions[sid].get("reasoning")
     reasoning = run_reasoning(cfg, model, body.get("reasoning"), previous)
     body.update(model=model, reasoning=reasoning)
-    body["attachments"] = save_run_attachments(sid, body.get("attachments") or [])
     try:
         goal = await goal_service().create(body)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    sessions[sid].update(task_mode="goal", model=model, reasoning=reasoning, selected_skills=body.get("skills") or [])
-    save_sessions_to_disk()
     return {"ok": True, "goal": goal}
 
 
@@ -4650,7 +2703,14 @@ async def delete_goal(goal_id: str):
         goal = await goal_service().control(goal_id, "delete")
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="目标不存在") from exc
-    return {"ok": True, "deleted_goal_id": goal_id, "session_id": goal["session_id"]}
+    sid = goal["session_id"]
+    result = {"ok": True, "deleted_goal_id": goal_id, "session_id": sid}
+    if sid not in sessions:
+        try:
+            await recover_session_removals(sid)
+        except OSError:
+            return JSONResponse(dict(result, cleanup_pending=True), status_code=202)
+    return result
 
 
 @app.get("/api/plans")
@@ -4679,67 +2739,12 @@ async def list_plans(session_id: str | None = None):
     }
 
 
-@app.post("/api/plans")
-async def replace_plan(request: Request):
-    body = await request.json()
-    session_id = str(body.get("session_id") or "")
-    session = safe_session(session_id)
-    raw_steps = body.get("steps")
-    if not isinstance(raw_steps, list):
-        text = str(body.get("text") or "").strip()
-        raw_steps = [part.strip() for part in re.split(r"(?:\r?\n|\s*\|\s*)", text) if part.strip()]
-    steps: list[dict[str, str]] = []
-    for index, item in enumerate(raw_steps[:40]):
-        if isinstance(item, dict):
-            title = str(item.get("title") or "").strip()
-            status = str(item.get("status") or ("in_progress" if index == 0 else "pending"))
-        else:
-            title = str(item or "").strip()
-            status = "in_progress" if index == 0 else "pending"
-        if not title:
-            continue
-        if status not in PLAN_STEP_STATUSES:
-            raise HTTPException(status_code=400, detail="invalid plan status")
-        steps.append({"id": str(uuid.uuid4())[:8], "title": title[:240], "status": status})
-    session["plan"] = {"steps": steps, "updated": now_ts()}
-    session["updated"] = now_ts()
-    save_sessions_to_disk()
-    return await list_plans(session_id)
-
-
-@app.patch("/api/plans/{session_id}/{step_id}")
-async def update_plan_step(session_id: str, step_id: str, request: Request):
-    session = safe_session(session_id)
-    body = await request.json()
-    status = str(body.get("status") or "")
-    if status not in PLAN_STEP_STATUSES:
-        raise HTTPException(status_code=400, detail="invalid plan status")
-    plan = session.get("plan") if isinstance(session.get("plan"), dict) else {"steps": []}
-    target = next((step for step in plan.get("steps") or [] if str(step.get("id")) == step_id), None)
-    if target is None:
-        raise HTTPException(status_code=404, detail="plan step not found")
-    if status == "in_progress":
-        for step in plan.get("steps") or []:
-            if step.get("status") == "in_progress":
-                step["status"] = "pending"
-    target["status"] = status
-    if status == "completed" and not any(step.get("status") == "in_progress" for step in plan.get("steps") or []):
-        next_pending = next((step for step in plan.get("steps") or [] if step.get("status") == "pending"), None)
-        if next_pending is not None:
-            next_pending["status"] = "in_progress"
-    plan["updated"] = now_ts()
-    session["plan"] = plan
-    session["updated"] = now_ts()
-    save_sessions_to_disk()
-    return await list_plans(session_id)
-
-
 @app.get("/api/project-file")
 async def project_file_preview(session_id: str, path: str, mode: str = Query(default=MODE_CLAUDE)):
     session = safe_session(session_id)
     if normalize_session_mode(session.get("mode")) != require_canonical_mode(mode):
         raise HTTPException(status_code=409, detail="文件不属于当前 Agent 工作区")
-    root = str(session.get("workdir") or "").strip()
+    root = str(session.get("workdir") or "")
     if not root:
         raise HTTPException(status_code=400, detail="请先选择项目目录")
     try:
@@ -4754,7 +2759,7 @@ async def project_index(session_id: str | None = None, query: str = "", mode: st
     session = sessions.get(str(session_id)) if session_id else None
     if session and normalize_session_mode(session.get("mode")) != selected_mode:
         raise HTTPException(status_code=409, detail="工作区不属于当前 Agent")
-    workdir = str((session or {}).get("workdir") or "").strip()
+    workdir = str((session or {}).get("workdir") or "")
     if selected_mode == MODE_CLAUDE:
         if not workdir or not Path(workdir).is_dir():
             return {"ok": True, "status": "context-required", "engine": "desktop-file-browser", "root": "", "entries": [], "reason": "请先为此会话选择项目目录。"}
@@ -4792,7 +2797,7 @@ async def project_index(session_id: str | None = None, query: str = "", mode: st
             args = {"project_root": workdir}
             if query:
                 args["query"] = query
-                indexed = await port.control("harness.operation", target="project-index.search", args=args)
+                indexed = await port.control("harness.operation", target="project-index.search", args=args, selected_project=True)
                 results = indexed.get("results") if isinstance(indexed, dict) else []
                 return {
                     "ok": True,
@@ -4801,6 +2806,7 @@ async def project_index(session_id: str | None = None, query: str = "", mode: st
                     "root": workdir,
                     "entries": [{"path": str(item.get("path") or ""), "size": 0, "match": item.get("match"), "snippet": item.get("snippet")} for item in results if visible_project_path(item.get("path"))],
                     "source": indexed.get("source") if isinstance(indexed, dict) else "index",
+                    "truncated": bool(indexed.get("truncated")) if isinstance(indexed, dict) else False,
                 }
             snapshot = await port.control("harness.operation", target="project-index.snapshot", args={})
             if not isinstance(snapshot, dict) or not snapshot.get("explicit") or str(snapshot.get("projectRoot") or "") != workdir:
@@ -4818,104 +2824,6 @@ async def project_index(session_id: str | None = None, query: str = "", mode: st
         "entries": [],
         "reason": "Harness Application Port unavailable; project index is not read directly by the server.",
     }
-
-
-@app.get("/api/harness/snapshot")
-async def harness_snapshot(mode: str = Query(default=MODE_VINIPER), session_id: str = ""):
-    selected_mode = require_canonical_mode(mode)
-    if selected_mode != MODE_VINIPER:
-        return {"ok": True, "mode": selected_mode, "engine": "claude-code-cli", "status": "unavailable", "reason": "该管理面板仅属于 Viniper Harness。"}
-    port = VINIPER_TRANSPORT.application_port
-    if port is None:
-        return {"ok": True, "mode": selected_mode, "engine": "harness-runtime", "status": "unavailable", "reason": "Harness Application Port unavailable"}
-    try:
-        await sync_harness_host_configuration()
-        data = await port.control("harness.snapshot", native_session_id=session_id)
-        local_models = data.get("local_models") if isinstance(data.get("local_models"), dict) else {}
-        local_models["runner_status"] = local_model_runner_status()
-        data["local_models"] = local_models
-        return {"ok": True, "mode": selected_mode, "engine": "harness-runtime", "status": "available", **data}
-    except Exception as exc:
-        return {"ok": True, "mode": selected_mode, "engine": "harness-runtime", "status": "unavailable", "reason": str(exc) or "Harness 能力快照不可用"}
-
-
-@app.post("/api/harness/action")
-async def harness_action(request: Request):
-    body = await request.json()
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="Harness action body must be an object")
-    selected_mode = normalize_provider_mode(body.get("mode") or MODE_VINIPER)
-    if selected_mode != MODE_VINIPER:
-        raise HTTPException(status_code=409, detail="该能力仅属于 Viniper Harness；Claude code 保持原生 CLI")
-    port = VINIPER_TRANSPORT.application_port
-    if port is None:
-        raise HTTPException(status_code=409, detail="Harness Application Port unavailable")
-    target = str(body.get("target") or "").strip()
-    if not target:
-        raise HTTPException(status_code=400, detail="Harness action target is required")
-    if target in {"host.configure", "tools.snapshot", "provider.test"}:
-        raise HTTPException(status_code=409, detail="该操作仅属于 Workstation host；renderer 不可调用")
-    args = body.get("args") if isinstance(body.get("args"), dict) else {}
-    try:
-        data = await port.control("harness.operation", target=target, args=args, native_session_id=str(body.get("session_id") or ""))
-    except Exception as exc:
-        raise HTTPException(status_code=409, detail=str(exc) or "Harness operation unavailable") from exc
-    return {"ok": True, "mode": selected_mode, "owner": "harness-runtime", "target": target, "data": data}
-
-
-@app.get("/api/filesystem/roots")
-async def get_filesystem_roots():
-    settings = load_app_settings()
-    default_root = resolve_existing_directory(settings.get("workspace", {}).get("default_root"), platform_default_workspace_root())
-    return {
-        "ok": True,
-        "default_root": str(default_root),
-        "roots": filesystem_roots(),
-    }
-
-
-@app.get("/api/filesystem/children")
-async def get_filesystem_children(path: str | None = None):
-    current = resolve_existing_directory(path, platform_default_workspace_root())
-    directories: list[dict[str, Any]] = []
-    try:
-        for item in current.iterdir():
-            try:
-                if item.is_dir():
-                    directories.append({
-                        "path": str(item.resolve()),
-                        "name": item.name,
-                        "hidden": item.name.startswith("."),
-                    })
-            except Exception:
-                continue
-    except PermissionError:
-        raise HTTPException(status_code=403, detail="permission denied")
-    directories.sort(key=lambda item: item["name"].lower())
-    return {
-        "ok": True,
-        "path": str(current),
-        "name": current.name or str(current),
-        "parent": str(current.parent) if current.parent != current else "",
-        "directories": directories[:500],
-    }
-
-
-@app.post("/api/filesystem/folders")
-async def create_filesystem_folder(request: Request):
-    body = await request.json()
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="folder body must be an object")
-    parent = resolve_existing_directory(body.get("parent"), platform_default_workspace_root())
-    name = validate_folder_name(body.get("name"))
-    target = parent / name
-    try:
-        target.mkdir(parents=False, exist_ok=True)
-    except PermissionError:
-        raise HTTPException(status_code=403, detail="permission denied")
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    return {"ok": True, "path": str(target.resolve()), "name": target.name}
 
 
 def resolve_local_artifact_path(value: Any) -> Path:
@@ -4963,14 +2871,6 @@ async def open_local_artifact(request: Request):
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"open file failed: {exc}") from exc
     return {"ok": True, "path": str(path), "action": action}
-
-
-@app.post("/api/desktop/shortcut")
-async def create_desktop_shortcut():
-    if os.name != "nt":
-        return {"ok": False, "message": "当前系统不需要 Windows 桌面快捷方式。"}
-    await asyncio.to_thread(refresh_windows_shortcuts)
-    return {"ok": True, "message": f"桌面和开始菜单快捷方式已指向软件版 {APP_TITLE}。"}
 
 
 _update_other_mutations = 0
@@ -5205,17 +3105,15 @@ async def submit_run(session_id: str, request: Request):
     available = {str(item.get("id")) for item in get_skills(MODE_VINIPER, str(session.get("workdir") or ""))} if selected else set()
     if not isinstance(selected, list) or any(item not in available for item in selected):
         raise HTTPException(status_code=400, detail="所选技能不可用，请刷新技能列表")
-    model = chosen_model
-    session.update(reasoning=reasoning, task_mode=task_mode, selected_skills=selected)
+    options = {"reasoning": reasoning, "task_mode": task_mode, "selected_skills": selected}
     if not group:
+        options["model"] = chosen_model
         if local:
-            session["local_reasoning_preference"] = reasoning
-        session["model"] = model
-    save_sessions_to_disk()
-    attachments = save_run_attachments(session_id, body.get("attachments") or [])
-    record = coordinator.start(session_id,
-        lambda: stream_viniper_with_queue(session_id, user_msg, model=model, permission_mode=permission_mode, attachments=attachments),
-        metadata={"model": model, "permission_mode": permission_mode, "mode": MODE_VINIPER})
+            options["local_reasoning_preference"] = reasoning
+    record = direct_turns.start(coordinator, session_id, user_msg, body.get("attachments"), options=options,
+        metadata={"model": chosen_model, "permission_mode": permission_mode, "mode": MODE_VINIPER},
+        producer=lambda files, entry: stream_viniper_with_queue(session_id, user_msg, model=chosen_model,
+            permission_mode=permission_mode, attachments=files, admitted_message=entry))
     return StreamingResponse(coordinated_agent_event_stream(session_id, record.run_id), media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-Viniper-Run-Id": record.run_id})
 
@@ -5248,168 +3146,6 @@ async def get_agent_run_state(session_id: str):
 
 
 
-async def ensure_viniper_coordination_sessions(port) -> dict[str, Any]:
-    """Project existing Viniper shell sessions through the host-owned Application Port."""
-    configs = {}
-    rows = []
-    for item in sessions.values():
-        if normalize_session_mode(item.get("mode")) != MODE_VINIPER:
-            continue
-        selected_model = item.get("model") or ""
-        if selected_model not in configs:
-            configs[selected_model] = provider_config(selected_model, MODE_VINIPER, resolve_secret=False)
-        cfg = configs[selected_model]
-        rows.append({
-            "native_session_id": str(item.get("id") or ""),
-            "workdir": str(item.get("workdir") or DATA_DIR),
-            "permission_mode": harness_permission_mode(session_permission_mode(item)),
-            "provider_id": str(cfg.get("provider") or "deepseek"),
-            "base_url": str(cfg.get("base_url") or ""),
-            "model": provider_model_id(cfg.get("model")),
-            "agent": "viniper",
-        })
-    return await port.control("sessions.ensure", sessions=rows)
-
-
-def viniper_collaboration_session_ids() -> list[str]:
-    """Return the current Shell-owned Viniper session ids in display order."""
-    return [
-        str(session_id)
-        for session_id, item in sessions.items()
-        if normalize_session_mode(item.get("mode")) == MODE_VINIPER
-    ]
-
-
-def require_live_viniper_collaboration_session(session_id: str, field: str) -> str:
-    normalized = str(session_id or "").strip()
-    if normalized not in set(viniper_collaboration_session_ids()):
-        raise HTTPException(status_code=409, detail=f"{field} is not a current Viniper Shell session")
-    return normalized
-
-
-def filter_viniper_collaboration_snapshot(data: dict[str, Any], visible_ids: list[str]) -> dict[str, Any]:
-    """Keep persisted Harness state internal unless it belongs to a live Shell session."""
-    allowed = set(visible_ids)
-    projected = dict(data or {})
-    projected["sessions"] = [
-        item for item in projected.get("sessions", [])
-        if isinstance(item, dict) and str(item.get("native_session_id") or "") in allowed
-    ]
-    projected["envelopes"] = [
-        item for item in projected.get("envelopes", [])
-        if isinstance(item, dict)
-        and str(item.get("source_session_id") or "") in allowed
-        and str(item.get("target_session_id") or "") in allowed
-    ]
-    projected["waits"] = [
-        item for item in projected.get("waits", [])
-        if isinstance(item, dict)
-        and str(item.get("session_id") or "") in allowed
-        and (not item.get("from_session_id") or str(item.get("from_session_id")) in allowed)
-    ]
-    projected["subagents"] = [
-        item for item in projected.get("subagents", [])
-        if isinstance(item, dict)
-        and str(item.get("parent_session_id") or "") in allowed
-        and str(item.get("target_session_id") or "") in allowed
-    ]
-    return projected
-
-
-@app.get("/api/collaboration/{session_id}")
-async def collaboration_snapshot(session_id: str):
-    session = safe_session(session_id)
-    mode = require_canonical_mode(session.get("mode"))
-    if mode == MODE_VINIPER:
-        port = VINIPER_TRANSPORT.application_port
-        if port is None:
-            return {"ok": True, "mode": mode, "status": "unavailable", "reason": "Harness Application Port unavailable", "sessions": [], "subagents": []}
-        ensured = await ensure_viniper_coordination_sessions(port)
-        visible_ids = viniper_collaboration_session_ids()
-        data = await port.control("collaboration.snapshot", visible_native_session_ids=visible_ids)
-        data = filter_viniper_collaboration_snapshot(data, visible_ids)
-        unavailable = [row for row in ensured.get("ensured", []) if row.get("state") == "unavailable"]
-        return {"ok": True, "mode": mode, "status": "available", **data, "unavailable_sessions": unavailable}
-
-
-@app.post("/api/collaboration/{session_id}")
-async def collaboration_action(session_id: str, request: Request):
-    session = safe_session(session_id)
-    mode = require_canonical_mode(session.get("mode"))
-    body = await request.json()
-    action = str(body.get("action") or "")
-    if mode == MODE_VINIPER:
-        port = VINIPER_TRANSPORT.application_port
-        if port is None:
-            raise HTTPException(status_code=409, detail="Harness Application Port unavailable")
-        ensured = await ensure_viniper_coordination_sessions(port)
-        blocked = {row.get("native_session_id") for row in ensured.get("ensured", []) if row.get("state") == "unavailable"}
-        if any(value in blocked for value in (session_id, body.get("target_session_id"), body.get("source_session_id"))):
-            raise HTTPException(status_code=409, detail="所选会话的项目目录不存在或不可访问，请重新选择目录；历史会话未删除。")
-        visible_ids = viniper_collaboration_session_ids()
-        visibility = {"visible_native_session_ids": visible_ids}
-        if action == "delegate":
-            target_session_id = require_live_viniper_collaboration_session(body.get("target_session_id"), "target_session_id")
-            data = await port.control(
-                "collaboration.delegate",
-                source_native_session_id=session_id,
-                target_native_session_id=target_session_id,
-                task=str(body.get("task") or "").strip(),
-                **visibility,
-            )
-        elif action == "send_message":
-            target_session_id = require_live_viniper_collaboration_session(body.get("target_session_id"), "target_session_id")
-            data = await port.control(
-                "collaboration.send",
-                source_native_session_id=session_id,
-                target_native_session_id=target_session_id,
-                message=str(body.get("message") or "").strip(),
-                **visibility,
-            )
-        elif action == "wait_for_result":
-            from_session_id = str(body.get("source_session_id") or "").strip()
-            if from_session_id:
-                from_session_id = require_live_viniper_collaboration_session(from_session_id, "source_session_id")
-            data = await port.control(
-                "collaboration.wait",
-                native_session_id=session_id,
-                from_native_session_id=from_session_id,
-                envelope_type=str(body.get("envelope_type") or "result"),
-                correlation_id=str(body.get("correlation_id") or ""),
-                timeout_ms=max(0, min(int(body.get("timeout_ms") or 0), 86_400_000)),
-                **visibility,
-            )
-        elif action == "cancel_wait":
-            data = await port.control(
-                "collaboration.cancel-wait",
-                native_session_id=session_id,
-                wait_id=str(body.get("wait_id") or ""),
-                **visibility,
-            )
-        elif action == "mark_read":
-            data = await port.control(
-                "collaboration.mark-read",
-                native_session_id=session_id,
-                envelope_id=str(body.get("envelope_id") or ""),
-                **visibility,
-            )
-        elif action == "spawn_subagent":
-            target_session_id = require_live_viniper_collaboration_session(body.get("target_session_id"), "target_session_id")
-            data = await port.control(
-                "subagent.spawn",
-                parent_native_session_id=session_id,
-                target_native_session_id=target_session_id,
-                prompt=str(body.get("task") or "").strip(),
-                permission_mode=session_permission_mode(session),
-                **visibility,
-            )
-        elif action == "cancel_subagent":
-            data = await port.control("subagent.cancel", id=str(body.get("subagent_id") or ""))
-        else:
-            raise HTTPException(status_code=400, detail="unknown collaboration action")
-        return {"ok": True, "mode": mode, "action": action, **data}
-
-
 @app.get("/api/runs/{session_id}/queue")
 async def get_agent_queue(session_id: str):
     session = safe_session(session_id)
@@ -5435,14 +3171,12 @@ async def enqueue_agent_message(session_id: str, request: Request):
     message = str(body.get("message") or "").strip()
     if not message:
         raise HTTPException(status_code=400, detail="待发送内容不能为空")
-    attachments = save_run_attachments(session_id, body.get("attachments") or [])
-    item = agent_queue_store().enqueue(
-        session_id,
-        message,
-        mode=mode,
+    store = agent_queue_store()
+    item = store.enqueue(
+        session_id, message, mode=mode,
         model=str(coordinated_context.get("model") or allowed_model("", mode)),
         permission_mode=str(coordinated_context.get("permission_mode") or allowed_permission_mode(None, mode)),
-        attachments=attachments,
+        raw_attachments=body.get("attachments") or [],
     )
     return {"ok": True, "queued": True, "item": item}
 
@@ -5472,10 +3206,21 @@ async def cancel_agent_queue_item(session_id: str, item_id: str):
     return {"ok": True, "cancelled": True, "item_id": item.get("id")}
 
 
+@app.post("/api/runs/{session_id}/queue/{item_id}/retry")
+async def retry_agent_queue_item(session_id: str, item_id: str):
+    safe_session(session_id)
+    try:
+        item = agent_queue_store().retry(session_id, item_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, "item": item}
+
+
 @app.post("/api/runs/{session_id}/cancel")
 async def cancel_run(session_id: str):
     require_canonical_mode(safe_session(session_id).get("mode"))
-    agent_queue_store().clear_authorization(session_id)
     cancelled = await agent_run_coordinator().cancel(session_id)
     return {"ok": True, "cancelled": cancelled}
 
@@ -5577,63 +3322,22 @@ async def new_session(request: Request):
     }
 
 
-def session_preview(session):
-    """One line of visible conversation for the sidebar, including older sessions."""
-    latest_answer = True
-    for message in reversed(session.get("messages") or []):
-        role = message.get("role")
-        if role not in ("assistant", "user") or (role == "assistant" and not latest_answer):
-            continue
-        if role == "assistant":
-            latest_answer = False
-        text = message.get("content")
-        if isinstance(text, str):
-            for line in text[:640].splitlines():
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                if line.startswith(("```", "|", "$$", "\\")):
-                    break
-                if role == "assistant" and (line in ("由", "解", "解：") or line.endswith(("：", ":")) or re.fullmatch(r"\*\*[^*]+\*\*", line)):
-                    continue
-                line = re.sub(r"\*\*|__", "", line)
-                line = re.sub(r"\bsk-[\w-]{12,}", "••••", line)
-                return " ".join(line.split())[:90]
-        if message.get("attachments"):
-            return "附件"
-    return ""
+def public_session(sid, session, *, detail=False, resolve_capacity=context_capacity):
+    mode = normalize_session_mode(session.get("mode"))
+    capacity = resolve_capacity(session.get("model"), mode)
+    return session_view(sid, session, run=coordinated_run_snapshot(sid),
+                        usage=context_usage_payload(sid, capacity=capacity),
+                        model=session.get("model") or capacity["model"], detail=detail,
+                        default_workdir=str(default_session_workdir()) if detail and "workdir" not in session else "")
 
 
 @app.get("/api/sessions")
 async def list_sessions():
-    return {
-        "sessions": [
-            {
-                "id": sid,
-                "mode": normalize_session_mode(session.get("mode")), "discussion": session.get("discussion") is True,
-            "members": room_members(session, session.get("model") or allowed_model(None)) if session.get("discussion") else None,
-                "name": session.get("name") or sid,
-                "workdir": session.get("workdir") or "",
-                "count": len(session.get("messages", [])),
-                "preview": session_preview(session),
-                "created": session.get("created", 0),
-                "updated": session.get("updated", session.get("created", 0)),
-                "pinned": bool(session.get("pinned")),
-                "unread": bool(session.get("unread")),
-                "runtime_state": session_runtime_state(sid, session),
-                "pending_interaction": pending_interaction_for_session(sid),
-                "active_run": coordinated_run_snapshot(sid),
-                "revision": context_revision(session),
-                "context_usage": context_usage_payload(sid),
-                "permission_mode": str(session.get("permission_mode") or "ask"),
-        "task_mode": session.get("task_mode", "execute"), "reasoning": session.get("reasoning"),
-        "local_reasoning_preference": session.get("local_reasoning_preference"),
-        "model": session.get("model") or allowed_model(None, MODE_VINIPER),
-            }
-            for sid, session in sorted(sessions.items(), key=session_sort_key)
-            if normalize_session_mode(session.get("mode")) == MODE_VINIPER
-        ]
-    }
+    # Reuse deployment facts only within this response. The next request can see new settings.
+    resolve_capacity = cache(context_capacity)
+    return {"sessions": [public_session(sid, session, resolve_capacity=resolve_capacity)
+                         for sid, session in sorted(sessions.items(), key=session_sort_key)
+                         if normalize_session_mode(session.get("mode")) == MODE_VINIPER]}
 
 
 @app.get("/api/sessions/last")
@@ -5650,7 +3354,7 @@ async def last_session(mode: str | None = None):
     # Workstation cold-starts intentionally land on the mode's durable empty
     # home session.  Historical sessions remain available in the sidebar and
     # are only restored after an explicit user click.
-    candidates = [(sid, session) for sid, session in scoped if not session.get("messages") and session_runtime_state(sid, session) == "idle"]
+    candidates = [(sid, session) for sid, session in scoped if not session.get("messages") and session_runtime_state(session, coordinated_run_snapshot(sid)) == "idle"]
     if not candidates:
         candidates = scoped
     sid, session = max(
@@ -5658,31 +3362,7 @@ async def last_session(mode: str | None = None):
         key=lambda item: item[1].get("updated", item[1].get("created", 0)),
     )
     session = safe_session(sid)
-    return clean_payload_value({
-        "session": {
-            "session_id": sid,
-            "mode": normalize_session_mode(session.get("mode")), "discussion": session.get("discussion") is True,
-            "members": room_members(session, session.get("model") or allowed_model(None)) if session.get("discussion") else None,
-            "name": session.get("name", ""),
-            "workdir": session.get("workdir", str(default_session_workdir())),
-            "pinned": bool(session.get("pinned")),
-            "unread": bool(session.get("unread")),
-            "runtime_state": session_runtime_state(sid, session),
-            "pending_interaction": pending_interaction_for_session(sid),
-            "active_run": coordinated_run_snapshot(sid),
-            "native_runtime": session.get("native_runtime", {}),
-            "native_terminal_sync": session.get("native_terminal_sync"),
-            "messages": session.get("messages", []),
-            "message_count": len(session.get("messages", [])),
-            "updated": session.get("updated", session.get("created", 0)),
-            "revision": context_revision(session),
-            "context_usage": context_usage_payload(sid),
-            "permission_mode": str(session.get("permission_mode") or "ask"),
-        "task_mode": session.get("task_mode", "execute"), "reasoning": session.get("reasoning"),
-        "local_reasoning_preference": session.get("local_reasoning_preference"),
-        "model": session.get("model") or allowed_model(None, MODE_VINIPER),
-        }
-    })
+    return clean_payload_value({"session": public_session(sid, session, detail=True)})
 
 
 @app.get("/api/sessions/{session_id}")
@@ -5698,29 +3378,7 @@ async def get_session(session_id: str):
     sessions[session_id] = session
     if was_unread or len(session.get("messages", [])) != before_count:
         save_sessions_to_disk()
-    return clean_payload_value({
-        "session_id": session_id,
-        "mode": normalize_session_mode(session.get("mode")), "discussion": session.get("discussion") is True,
-            "members": room_members(session, session.get("model") or allowed_model(None)) if session.get("discussion") else None,
-        "name": session.get("name", ""),
-        "workdir": session.get("workdir", str(default_session_workdir())),
-        "pinned": bool(session.get("pinned")),
-        "unread": bool(session.get("unread")),
-        "runtime_state": session_runtime_state(session_id, session),
-        "pending_interaction": pending_interaction_for_session(session_id),
-        "active_run": coordinated_run_snapshot(session_id),
-        "native_runtime": session.get("native_runtime", {}),
-        "native_terminal_sync": session.get("native_terminal_sync"),
-        "messages": session.get("messages", []),
-        "message_count": len(session.get("messages", [])),
-        "updated": session.get("updated", session.get("created", 0)),
-        "revision": context_revision(session),
-        "context_usage": context_usage_payload(session_id),
-        "permission_mode": str(session.get("permission_mode") or "ask"),
-        "task_mode": session.get("task_mode", "execute"), "reasoning": session.get("reasoning"),
-        "local_reasoning_preference": session.get("local_reasoning_preference"),
-        "model": session.get("model") or allowed_model(None, MODE_VINIPER),
-    })
+    return clean_payload_value(public_session(session_id, session, detail=True))
 
 
 @app.get("/api/sessions/{session_id}/usage")
@@ -5734,9 +3392,9 @@ async def get_session_usage(
 
 
 @app.put("/api/sessions/{session_id}")
-async def update_session(session_id: str, request: Request):
-    session = safe_session(session_id)
+async def update_session(session_id: str, request: Request, view: str | None = None):
     body = await request.json()
+    session = dict(safe_session(session_id))
     if "workdir" in body and agent_run_coordinator().has_active(session_id):
         raise HTTPException(status_code=409, detail="请等待当前任务结束后更换工作目录。")
     if "members" in body:
@@ -5763,11 +3421,16 @@ async def update_session(session_id: str, request: Request):
     if "permission_mode" in body:
         session_mode = normalize_session_mode(session.get("mode"))
         session["permission_mode"] = require_permission_mode(body.get("permission_mode"), session_mode)
-        remember_workdir_permission_mode(session.get("workdir"), session["permission_mode"], session_mode)
     if metadata_changed:
         session["updated"] = now_ts()
-    save_sessions_to_disk()
-    return {"ok": True, "session": session}
+    session_store.commit_record(sessions, session_id, session)
+    if "permission_mode" in body:
+        remember_workdir_permission_mode(session.get("workdir"), session["permission_mode"], session_mode)
+    saved = sessions[session_id]
+    if view == "summary":
+        return {"ok": True, "session": public_session(session_id, saved)}
+    # Older callers receive the existing full record contract. Recovery instructions are host-private.
+    return {"ok": True, "session": {key:value for key, value in saved.items() if key != "schedule_submissions"}}
 
 
 @app.post("/api/workspaces/remove")
@@ -5781,13 +3444,7 @@ async def remove_workspace_binding(request: Request):
         raise HTTPException(status_code=409, detail="运行中的会话不能移除工作区绑定")
     previous = str(session.get("workdir") or "")
     existed_before = bool(previous and Path(previous).exists())
-    try:
-        session["workdir"] = ""
-        session["updated"] = now_ts()
-        save_sessions_to_disk()
-    except Exception:
-        session["workdir"] = previous
-        raise
+    session_store.commit_record(sessions, session_id, dict(session, workdir="", updated=now_ts()))
     return {
         "ok": True,
         "cancelled": False,
@@ -5801,21 +3458,25 @@ async def remove_workspace_binding(request: Request):
 
 @app.delete("/api/sessions/{session_id}")
 async def delete_session(session_id: str):
-    if _active_runs.get(session_id) or agent_run_coordinator().has_active(session_id):
+    if _active_runs.get(session_id):
         raise HTTPException(status_code=409, detail="运行中的会话必须先停止，才能删除。")
-    existed = session_id in sessions
-    session = sessions.get(session_id) or {}
-    require_canonical_mode(session.get("mode"))
-    if existed and normalize_provider_mode(session.get("mode")) == MODE_VINIPER:
-        try:
-            await VINIPER_TRANSPORT.application_port.delete_session(session_id)
-        except Exception as exc:
-            raise HTTPException(status_code=409, detail=f"Harness 会话删除失败：{exc}") from exc
-    sessions.pop(session_id, None)
-    remove_session_runtime_data(session_id)
-    context_usage_ledger().remove(session_id)
-    save_sessions_to_disk()
-    return {"ok": True, "deleted": existed}
+    with agent_run_coordinator().removing_session(session_id):
+        async with schedule_host().admissions.owner_lock(session_id):
+            existed = session_id in sessions
+            session = sessions.get(session_id) or {}
+            require_canonical_mode(session.get("mode"))
+            if existed:
+                try:
+                    await commit_native_removal(session_id, sessions, session_store, VINIPER_TRANSPORT.application_port)
+                except RemovalRefused as exc:
+                    raise HTTPException(status_code=409, detail=f"Harness 会话删除失败：{exc}") from exc
+            try:
+                await recover_session_removals(session_id)
+            except OSError as exc:
+                if existed:
+                    return JSONResponse({"ok": True, "deleted": True, "cleanup_pending": True}, status_code=202)
+                raise HTTPException(503, "关联内容的清理尚未完成。") from exc
+            return {"ok": True, "deleted": existed}
 
 
 @app.get("/api/skills")
@@ -5838,138 +3499,40 @@ async def list_plugins(mode: str = Query(default=MODE_VINIPER), session_id: str 
     return {"ok": True, "mode": MODE_VINIPER, "plugins": payload.get("plugins", [])}
 
 
-def registered_skill(filename: str, mode: str, session_id: str):
-    selected_mode = require_canonical_mode(mode)
-    workdir = str(safe_session(session_id).get("workdir") or "") if session_id else str(default_session_workdir())
-    if not filename or not filename.endswith(".md"):
-        raise HTTPException(status_code=400, detail="invalid skill filename")
-    skill = next((item for item in get_skills(selected_mode, workdir) if item.get("id") == filename), None)
-    path = skill_file_from_record(skill, selected_mode, workdir) if skill else None
-    if not path:
-        raise HTTPException(status_code=404, detail="skill not found")
-    return skill, path, workdir
-
-
-def editable_skill(skill, path: Path, workdir: str) -> bool:
-    roots = dict(unique_skill_source_roots(MODE_VINIPER, workdir))
-    root = roots.get(skill["source"])
-    if not root or skill["source"] not in {"viniper-user", "workspace-agents", "workspace-codex", "global-codex", "global-agents"}:
-        return False
-    # Managed links remain owned by their package. Only modify ordinary files in the registered root.
-    return (path.resolve() == path.absolute() and path.is_relative_to(root)
-            and path.is_file() and not path.resolve().is_relative_to(APP_DIR.resolve())
-            and os.access(path, os.W_OK) and os.access(path.parent, os.W_OK))
+def _skill_workdir(session_id: str) -> str:
+    return str(safe_session(session_id).get("workdir") or "") if session_id else str(default_session_workdir())
 
 
 @app.post("/api/skills")
 async def create_personal_skill(request: Request):
     body = await request.json()
-    values = {}
-    for key, label, limit in (("name", "名称", 60), ("description", "适用场景", 180), ("instructions", "操作步骤", 24000)):
-        value = body.get(key) if isinstance(body, dict) else None
-        if not isinstance(value, str) or not value.strip() or len(value.strip()) > limit:
-            raise HTTPException(400, f"{label}需要 1 至 {limit} 个字符")
-        values[key] = value.strip()
-    if any(len(values[k].splitlines()) != 1 for k in ("name", "description")):
-        raise HTTPException(400, "名称和适用场景各占一行")
-    slug = re.sub(r"[^\w-]+", "-", values["name"].casefold()).strip("-_")
-    if not slug:
-        raise HTTPException(400, "名称中需要包含文字或数字")
-    root = DATA_DIR / "skills"
-    root.mkdir(parents=True, exist_ok=True)
-    directory = root / ("flow-" + slug)
     try:
-        directory.mkdir()
-    except FileExistsError:
-        raise HTTPException(409, "已有同名技能，请换一个名称")
-    path = directory / "SKILL.md"
-    pending = directory / ".pending"
-    try:
-        header = "\n".join(key + ": " + json.dumps(values[key], ensure_ascii=False) for key in ("name", "description"))
-        pending.write_text("---\n" + header + "\n---\n\n" + values["instructions"] + "\n", encoding="utf-8")
-        pending.replace(path)
-    except OSError:
-        pending.unlink(missing_ok=True)
-        directory.rmdir()
-        raise
-    _skills_cache.clear()
-    return {"id": f"viniper-user:{directory.name}/SKILL.md", "name": values["name"]}
+        return skill_catalog.create_personal(body)
+    except SkillError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
 
 @app.get("/api/skills/{filename:path}")
 async def read_skill(filename: str, mode: str = Query(default=MODE_VINIPER), session_id: str = ""):
-    skill, path, workdir = registered_skill(filename, mode, session_id)
-    return {
-        "editable": editable_skill(skill, path, workdir),
-        "id": filename,
-        "filename": path.name,
-        "source": skill.get("source", "") if skill else "",
-        "display_name": skill.get("display_name", "") if skill else "",
-        "display_description": skill.get("display_description", "") if skill else "",
-        "display_category": skill.get("display_category", "") if skill else "",
-        "mode": MODE_VINIPER,
-        "availability": copy.deepcopy(skill.get("availability") or {}) if skill else {},
-        "content": path.read_text(encoding="utf-8", errors="replace"),
-    }
+    selected_mode = require_canonical_mode(mode)
+    workdir = _skill_workdir(session_id)
+    try:
+        return skill_catalog.read_detail(filename, mode=selected_mode, workdir=workdir, skills=get_skills(selected_mode, workdir))
+    except SkillError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
 
 @app.put("/api/skills/{filename:path}")
 async def update_skill(filename: str, request: Request, session_id: str = ""):
     body = await request.json()
-    if not isinstance(body, dict) or not isinstance(body.get("content"), str) or not body["content"].strip():
-        raise HTTPException(status_code=400, detail="技能说明不能为空")
-    skill, path, workdir = registered_skill(filename, MODE_VINIPER, session_id)
-    if not editable_skill(skill, path, workdir):
-        raise HTTPException(status_code=403, detail="此技能由安装包或共享来源维护")
-    # Compare the editor's original text before replacing; never overwrite newer local changes.
-    original = path.read_bytes()
-    if original.decode("utf-8").replace("\r\n", "\n") != body.get("original"):
-        raise HTTPException(status_code=409, detail="源文件已更改。请保留你的草稿，重新打开编辑页后合并。")
-    content = body["content"].replace("\r\n", "\n")
-    if b"\r\n" in original:
-        content = content.replace("\n", "\r\n")
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".viniper-skill-")
+    workdir = _skill_workdir(session_id)
     try:
-        with os.fdopen(fd, "wb") as file:
-            file.write(content.encode("utf-8"))
-        shutil.copymode(path, temporary)
-        if path.is_symlink() or path.read_bytes() != original:
-            raise HTTPException(status_code=409, detail="源文件已更改，请重新打开后合并")
-        os.replace(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
-    _skills_cache.clear()
-    return {"ok": True}
+        return skill_catalog.update_file(filename, body, workdir=workdir, skills=get_skills(MODE_VINIPER, workdir))
+    except SkillError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
 
 DEFAULT_AUTO_COMPACT_THRESHOLD = 0.95
-CONTEXT_COMPRESS_THRESHOLD = DEFAULT_AUTO_COMPACT_THRESHOLD
-
-
-def context_limit_for_model(
-    model: str,
-    *,
-    mode: str = MODE_VINIPER,
-    provider_id: Any = None,
-) -> int:
-    selected_mode = normalize_provider_mode(mode)
-    if selected_mode == MODE_VINIPER:
-        local_provider = provider_for_mode(load_app_settings(), selected_mode)
-        local = local_agent_contract(str(local_provider.get("base_url") or ""), str(model))
-        if local and (provider_id is None or str(provider_id) == str(local_provider.get("id"))):
-            return int(local["context_tokens"])
-    selected_provider = provider_id
-    if selected_provider is None:
-        try:
-            selected_provider = capacity_provider_id(connection_for_model(load_app_settings(), selected_mode, model))
-        except Exception:
-            selected_provider = "deepseek" if selected_mode == MODE_VINIPER else "anthropic"
-    capacity = model_capacity_metadata(model, provider_id=selected_provider, mode=selected_mode)
-    if capacity["status"] == "verified":
-        return max(0, int(capacity["context_window"] or 0))
-    # Unknown deployments are deliberately unavailable; do not silently use
-    # the historical 128K fallback when a third-party capacity is unverified.
-    return 0
 
 
 def effective_auto_compact_threshold() -> float:
@@ -5986,29 +3549,6 @@ def effective_auto_compact_threshold() -> float:
     return min(max(value, 0.5), 0.99)
 
 
-def context_revision(session: dict[str, Any]) -> str:
-    """Return a monotonic-enough revision without reading message contents."""
-    updated = float(session.get("updated") or session.get("created") or 0)
-    message_count = len(session.get("messages", []))
-    claude_session_id = str(session.get("claude_session_id") or "")
-    return f"{updated:.6f}:{message_count}:{claude_session_id}"
-
-
-@app.post("/api/compress/{session_id}")
-async def compress_context(session_id: str, request: Request):
-    """Compatibility endpoint; native Claude Code exclusively owns compaction."""
-    session = safe_session(session_id)
-    return {
-        "ok": True,
-        "compressed": False,
-        "reason": "native_compaction_only",
-        "status": "idle",
-        "session_id": session_id,
-        "claude_session_id": str(session.get("claude_session_id") or ""),
-        "usage": context_usage_payload(session_id),
-    }
-
-
 class ApplicationStaticFiles(StaticFiles):
     async def get_response(self, path, scope):
         response = await super().get_response(path, scope)
@@ -6020,12 +3560,8 @@ class ApplicationStaticFiles(StaticFiles):
 app.mount("/static", ApplicationStaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
-def _startup_cleanup() -> None:
-    """Reconcile exact journaled owners and make interrupted turns visible."""
-    loaded = load_sessions_from_disk()
-    sessions.clear()
-    sessions.update(loaded)
-    recovered = []
+def recover_interrupted_sessions() -> None:
+    """Finish pending projections from the catalogue hydrated during host initialization."""
     any_changed = False
     for sid, session in sessions.items():
         if session.get("mode") != MODE_VINIPER: continue
@@ -6050,21 +3586,22 @@ def _startup_cleanup() -> None:
                 session["unread"] = True
             cleaned_messages.append(msg)
         session["messages"] = cleaned_messages
+        unfinished = finish_unanswered_turn(session, "failed", restarted=True, timestamp=now_ts())
+        if unfinished is not None:
+            session.update(unfinished)
+            session_changed = True
         if session_changed:
             session["updated"] = now_ts()
             any_changed = True
-    if not _sessions_corrupt_lock and (any_changed or (sessions and not SESSIONS_FILE.exists())):
+    if any_changed or (sessions and not SESSIONS_FILE.exists()):
         save_sessions_to_disk()
     _session_locks.clear()
-    print(f"  Startup cleanup: {len(sessions)} sessions normalized; {len(recovered)} journal entries reconciled.")
 
 
 if __name__ == "__main__":
     import webbrowser
 
     import uvicorn
-
-    _startup_cleanup()
 
     port = int(env_value("VINIPER_UI_PORT", "17373"))
     url = f"http://127.0.0.1:{port}"

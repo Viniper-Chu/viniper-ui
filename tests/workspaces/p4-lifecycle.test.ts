@@ -126,6 +126,36 @@ test("P4 merge conflict stops and retains both the target conflict and isolated 
   }
 });
 
+test("Git status, diff and commit preserve Chinese and spaced filenames and require both sides of a rename", async () => {
+  const fixture = await gitFixture();
+  const repo = fixture.projectRoot;
+  const git = new LocalGitService({ managedRoot: join(fixture.dataRoot, "git-output") });
+  const original = "参数题 初稿.tex", renamed = "参数题 定稿.tex";
+  try {
+    await execGit(repo, ["config", "core.quotePath", "true"]);
+    await writeFile(join(repo, original), "第一稿\n");
+    assert.deepEqual((await git.status(repo)).entries.map(entry => entry.path), [original]);
+    const first = await git.commitOwnedPaths(repo, [original], "记录初稿", [original]);
+    assert.equal(first.ok, true, first.error);
+    await writeFile(join(repo, original), "第二稿\n");
+    const diff = await git.diff(repo);
+    assert.deepEqual(diff.files, [original]);
+    const expected = await execFile("git", ["diff", "--no-ext-diff", "--binary", "--"], { cwd: repo });
+    assert.equal(diff.patch, expected.stdout);
+    await execGit(repo, ["mv", original, renamed]);
+    assert.deepEqual((await git.status(repo)).entries.map(entry => entry.path), [renamed]);
+    const denied = await git.commitOwnedPaths(repo, [renamed], "只拥有新路径", [renamed]);
+    assert.equal(denied.error, "PRE_STAGED_PATH_NOT_OWNED");
+    const result = await git.commitOwnedPaths(repo, [renamed], "记录改名", [original, renamed]);
+    assert.equal(result.ok, true, result.error);
+    assert.deepEqual(new Set(result.paths), new Set([original, renamed]));
+    assert.equal((await git.status(repo)).clean, true);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+    await rm(fixture.dataRoot, { recursive: true, force: true });
+  }
+});
+
 async function gitFixture(): Promise<{ root: string; projectRoot: string; dataRoot: string; now: number }> {
   const residue = resolve(process.cwd(), "codex", "运行残留");
   await mkdir(residue, { recursive: true });

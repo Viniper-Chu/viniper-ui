@@ -1,21 +1,11 @@
-import { realpath } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import type { DocumentPaths } from "./contracts";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { JsonSchema } from "../../core/provider-contracts";
-import type { ToolExecutionContext, ToolExecutor, ToolResult } from "../tools/tool-registry";
+import type { ToolExecutor, ToolResult } from "../tools/tool-registry";
 
 export interface DocumentWorkflowHost {
   available(operation: "handout" | "pdf"): boolean;
   execute(operation: "handout" | "pdf", input: Record<string, unknown>, signal: AbortSignal): Promise<Record<string, any>>;
-}
-
-async function taskDirectory(context: ToolExecutionContext, requested?: unknown): Promise<string> {
-  const current = context.taskDirectory ?? context.projectRoot;
-  if (!current) throw new Error("请先选择本次任务的工作目录。");
-  const root = await realpath(current);
-  const target = requested === undefined ? root : await realpath(resolve(root, String(requested)));
-  const delta = relative(root, target);
-  if (delta === ".." || delta.startsWith("../") || isAbsolute(delta)) throw new Error("输出目录必须在本次任务的工作目录内。");
-  return target;
 }
 
 function receipt(toolId: string, data: Record<string, any>): ToolResult {
@@ -23,7 +13,7 @@ function receipt(toolId: string, data: Record<string, any>): ToolResult {
   return { toolId, text: JSON.stringify(data), data, displayText: JSON.stringify(data, null, 2), isError: !ok };
 }
 
-export function createDocumentWorkflowTools(host: DocumentWorkflowHost): ToolExecutor[] {
+export function createDocumentWorkflowTools(host: DocumentWorkflowHost, files: DocumentPaths): ToolExecutor[] {
   const tools: ToolExecutor[] = [];
   if (host.available("handout")) tools.push({
     name: "file.math.handout", readOnly: false, authorizationScope: "computer",
@@ -45,13 +35,13 @@ export function createDocumentWorkflowTools(host: DocumentWorkflowHost): ToolExe
     },
     async execute(request, context) {
       try {
-        const directory = await taskDirectory(context, request.input?.directory);
+        const directory = await files.taskDirectory(context.taskDirectory ?? context.projectRoot, request.input?.directory === undefined ? undefined : String(request.input.directory));
         const input: Record<string, unknown> = { ...request.input, directory };
         if (Object.hasOwn(input, "questions") === Object.hasOwn(input, "questions_file")) throw new Error("questions与questions_file必须且只能提供一种；不要省略题目。");
         if (input.questions_file !== undefined) {
           if (typeof input.questions_file !== "string" || !isAbsolute(input.questions_file)) throw new Error("questions_file需要已保存的完整绝对路径。");
           if (!Number.isInteger(input.expected_question_count) || Number(input.expected_question_count) <= 0) throw new Error("文件模式必须提供原计划的expected_question_count正整数；不能自动按现有内容降低题数。");
-          input.questions_file = await realpath(input.questions_file);
+          input.questions_file = await files.sourceFile(input.questions_file);
         }
         const data = await host.execute("handout", input, context.signal);
         const result = receipt(request.id, data);
@@ -100,7 +90,7 @@ export function createDocumentWorkflowTools(host: DocumentWorkflowHost): ToolExe
       try {
         const input = request.input ?? {};
         if (typeof input.path !== "string" || !isAbsolute(input.path)) throw new Error("请提供已有 PDF 的完整绝对路径。");
-        const root = await taskDirectory(context);
+        const root = await files.taskDirectory(context.taskDirectory ?? context.projectRoot);
         const output_dir = join(root, "编译维护", "PDF检查", context.runId.replace(/[^a-zA-Z0-9_-]/g, "_"), request.id.replace(/[^a-zA-Z0-9_-]/g, "_"), basename(input.path, ".pdf"));
         return receipt(request.id, await host.execute("pdf", { ...input, output_dir }, context.signal));
       } catch (error) { return { ...receipt(request.id, { success: false, error: (error as Error).message }), cancelled: context.signal.aborted }; }

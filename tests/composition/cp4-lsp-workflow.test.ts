@@ -1,3 +1,4 @@
+import { WorkflowSlots } from "../../src/features/workflows/workflow-slots";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -18,7 +19,7 @@ test("CP4：TypeScript/JavaScript LSP provider 完成四个语义操作并只返
     await mkdir(join(root, "src"), { recursive: true });
     await writeFile(join(root, "src", "main.ts"), "export function greet(name: string) { return name; }\nconst value = greet('x');\n", "utf8");
     const filesystem = new NodeProjectFilesystem({ protectedRoots: [join(root, ".managed")], managedRoot: join(root, ".managed") });
-    const index = new ProjectIndexService();
+    const index = new ProjectIndexService(filesystem);
     const lsp = new LspService({ filesystem, index, localProvider: "typescript-javascript" });
     const definition = await lsp.navigate({ sessionId: "s", projectRoot: root, operation: "definition", path: "src/main.ts", symbol: "greet" });
     const references = await lsp.navigate({ sessionId: "s", projectRoot: root, operation: "references", path: "src/main.ts", symbol: "greet" });
@@ -41,7 +42,7 @@ test("CP4：语言服务不可用时回退 ProjectIndexService，并标记 fallb
   try {
     await writeFile(join(root, "main.js"), "export const marker = 1;\n", "utf8");
     const filesystem = new NodeProjectFilesystem({ protectedRoots: [join(root, ".managed")], managedRoot: join(root, ".managed") });
-    const index = new ProjectIndexService();
+    const index = new ProjectIndexService(filesystem);
     await index.build(root, true);
     const lsp = new LspService({ filesystem, index, localProvider: "unavailable" });
     const result = await lsp.navigate({ sessionId: "s", projectRoot: root, operation: "references", path: "main.js", symbol: "marker" });
@@ -62,7 +63,7 @@ test("R16：TypeScript 语义定义跨文件解析，不能把当前文件正则
     await writeFile(join(root, "src", "definition.ts"), "export function sharedMarker(value: string) { return value.length; }\n", "utf8");
     await writeFile(join(root, "src", "consumer.ts"), "import { sharedMarker } from './definition';\nexport const result = sharedMarker('ok');\n", "utf8");
     const filesystem = new NodeProjectFilesystem({ protectedRoots: [join(root, ".managed")], managedRoot: join(root, ".managed") });
-    const index = new ProjectIndexService();
+    const index = new ProjectIndexService(filesystem);
     const lsp = new LspService({ filesystem, index, localProvider: "typescript-javascript" });
     const definition = await lsp.navigate({ sessionId: "r16", projectRoot: root, operation: "definition", path: "src/consumer.ts", symbol: "sharedMarker", line: 2, character: 23 });
     const references = await lsp.navigate({ sessionId: "r16", projectRoot: root, operation: "references", path: "src/consumer.ts", symbol: "sharedMarker", line: 2, character: 23 });
@@ -258,3 +259,206 @@ class FakeCoordination {
     return envelope;
   }
 }
+
+for (const kind of ["workflow", "subagent"] as const) {
+  test("simultaneous " + kind + " submissions take one slot each and finish in order", async () => {
+    const runtime = new FakeWorkflowRuntime();
+    const permission = new PermissionPolicy("fail-closed");
+    await permission.setAccess("parent", undefined, "computer-runtime");
+    const subagents = new SubagentService({coordination: new FakeCoordination(runtime), runtime, permission, maxConcurrent: 1});
+    const workflows = new WorkflowService({runtime, subagents, permission, maxConcurrent: 1});
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 2000);
+    try {
+      const results = await Promise.all(["一", "二", "三"].map(prompt => kind === "subagent"
+        ? subagents.spawn({parentSessionId: "parent", targetSessionId: "worker", prompt, permissionMode: "auto", signal: controller.signal})
+        : workflows.run({sessionId: "parent", permissionMode: "auto", input: {}, signal: controller.signal, definition: {
+          id: prompt, revision: 1, name: prompt, mode: "prompt-chaining", inputSchema: {type: "object"}, outputSchema: {type: "object"},
+          steps: [{id: "step", kind: "prompt", prompt}],
+        }})));
+      assert.deepEqual(results.map(result => result.status), ["completed", "completed", "completed"]);
+      assert.equal(runtime.maxOverlappingSends, 1);
+      assert.deepEqual(runtime.intents.map(intent => intent.text), ["一", "二", "三"]);
+    } finally {
+      clearTimeout(timeout);
+      await workflows.dispose();
+      await subagents.dispose();
+    }
+  });
+}
+
+test("a cancelled waiter leaves the next slot available and a repeated release cannot grant two slots", async () => {
+  const slots = new WorkflowSlots(1, "cancelled");
+  const first = await slots.acquire();
+  const controller = new AbortController();
+  const cancelled = slots.acquire(controller.signal);
+  let grants = 0;
+  const second = slots.acquire().then(release => { grants++; return release; });
+  const third = slots.acquire().then(release => { grants++; return release; });
+  controller.abort();
+  await assert.rejects(cancelled, /cancelled/u);
+  first();
+  const releaseSecond = await second;
+  first();
+  await Promise.resolve();
+  assert.equal(grants, 1);
+  releaseSecond();
+  (await third)();
+  assert.equal(grants, 2);
+});
+
+test("delegation keeps queued and running receipts together and persists both terminal outcomes", async () => {
+  const runtime = new FakeWorkflowRuntime();
+  const permission = new PermissionPolicy("fail-closed");
+  await permission.setAccess("parent", undefined, "computer-runtime");
+  let unblock!: () => void, entered!: () => void;
+  const gate = new Promise<void>(resolve => { unblock = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const coordination = new FakeCoordination(runtime);
+  let saved: SubagentSnapshot = { maxConcurrent: 1, active: [], recent: [] };
+  const service = new SubagentService({runtime, permission, maxConcurrent: 1,
+    coordination: {delegateTask: async (...args) => { entered(); await gate; return coordination.delegateTask(...args); }},
+    persistence: {load: async () => undefined, save: async snapshot => {saved = structuredClone(snapshot);}},
+  });
+  const controller = new AbortController();
+  const input = {parentSessionId: "parent", targetSessionId: "worker", permissionMode: "auto" as const};
+  const first = service.spawn({...input, prompt: "first"});
+  await started;
+  const second = service.spawn({...input, prompt: "second", signal: controller.signal});
+  const settled = Promise.allSettled([first, second]);
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(saved.active.map(r => r.status), ["running", "queued"]);
+    controller.abort();
+    const cancelled = await second;
+    assert.equal(cancelled.status, "cancelled");
+    unblock();
+    assert.equal((await first).status, "completed");
+    assert.deepEqual(saved.active, []);
+    assert.deepEqual(saved.recent.map(r => r.status), ["cancelled", "completed"]);
+    assert.deepEqual(runtime.intents.map(intent => intent.text), ["first"]);
+  } finally {
+    controller.abort();
+    unblock();
+    await settled;
+    service.dispose();
+  }
+});
+
+test("disposing during delegation setup cancels its eventual run and waits for the final receipt", async () => {
+  const runtime = new FakeWorkflowRuntime();
+  const permission = new PermissionPolicy("fail-closed");
+  await permission.setAccess("parent", undefined, "computer-runtime");
+  const coordination = new FakeCoordination(runtime);
+  let entered!: () => void, unblock!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { unblock = resolve; });
+  let saved: SubagentSnapshot | undefined;
+  const service = new SubagentService({runtime, permission, coordination: {
+    delegateTask: async (...args) => { entered(); await gate; return coordination.delegateTask(...args); },
+  }, persistence: {load: async () => undefined, save: async snapshot => {saved = snapshot;}}});
+  const task = service.spawn({parentSessionId: "parent", targetSessionId: "worker", prompt: "cancel", permissionMode: "auto"});
+  await started;
+  let closed = false;
+  const shutdown = service.dispose().then(() => { closed = true; });
+  await Promise.resolve();
+  assert.equal(closed, false);
+  unblock();
+  assert.equal((await task).status, "cancelled");
+  await shutdown;
+  assert.equal(closed, true);
+  assert.deepEqual(saved?.active, []);
+  assert.equal(saved?.recent[0]?.status, "cancelled");
+  assert.equal(runtime.runs[0].status, "cancelled");
+});
+
+test("workflow shutdown joins a request still saving its definition and prevents late child dispatch", async () => {
+  const runtime = new FakeWorkflowRuntime(true);
+  const permission = new PermissionPolicy("interactive");
+  const subagents = new SubagentService({ coordination: new FakeCoordination(runtime), runtime, permission });
+  let started!: () => void, release!: () => void;
+  const entered = new Promise<void>(r => { started = r; });
+  const gate = new Promise<void>(r => { release = r; });
+  let first = true;
+  const workflows = new WorkflowService({ runtime, subagents, permission, persistence: {
+    load: async () => undefined,
+    save: async () => { if (first) { first = false; started(); await gate; } },
+  } });
+  const input = { sessionId: "parent", permissionMode: "auto" as const, input: {}, definition: {
+    id: "joining", revision: 1, name: "保存中关闭", mode: "prompt-chaining" as const,
+    inputSchema: {type: "object" as const}, outputSchema: {type: "object" as const},
+    steps: [{id: "step", kind: "prompt" as const, prompt: "验证终态"}],
+  } };
+  try {
+    const running = workflows.run(input);
+    await entered;
+    let done = false;
+    const stopped = Promise.resolve(workflows.dispose()).then(() => { done = true; });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const early = done;
+    release();
+    const result = await running;
+    await stopped;
+    assert.equal(early, false);
+    assert.equal(result.status, "cancelled");
+    assert.equal(runtime.intents.length, 0);
+    await assert.rejects(workflows.run(input), /关闭/u);
+  } finally { release(); await workflows.dispose(); await subagents.dispose(); }
+});
+
+test("parallel workflow steps receive their own early completions and leave no listeners on a refused send", async t => {
+  const runtime = new FakeWorkflowRuntime(true), permission = new PermissionPolicy("fail-closed");
+  const subagents = new SubagentService({ coordination: new FakeCoordination(runtime), runtime, permission });
+  const workflows = new WorkflowService({ runtime, subagents, permission });
+  const original = runtime.send.bind(runtime), listen = runtime.onRunCompleted.bind(runtime);
+  let listeners = 0, submitted = 0, open!: () => void;
+  const both = new Promise<void>(resolve => { open = resolve; });
+  t.mock.method(runtime, "onRunCompleted", (callback: Parameters<typeof listen>[0]) => {
+    listeners++;
+    const detach = listen(callback);
+    return () => { listeners--; detach(); };
+  });
+  t.mock.method(runtime, "send", async (intent: Parameters<typeof original>[0]) => {
+    if (intent.text === "拒绝") return { accepted: false, queued: false, reason: "fixture refusal" };
+    if (++submitted === 2) open();
+    await both;
+    return original(intent);
+  });
+  const run = (prompts: string[]) => workflows.run({ sessionId: "parent", permissionMode: "full", input: {},
+    definition: { id: "parallel-owner", revision: 1, name: "并行步骤", mode: "parallelisation",
+      inputSchema: { type: "object" }, outputSchema: { type: "object" },
+      steps: prompts.map((prompt, i) => ({ id: "s" + i, kind: "prompt", prompt })) },
+  });
+  try {
+    const result = await run(["检查左端点", "检查右端点"]);
+    assert.deepEqual(result.steps.map(s => s.output), ["完成：检查左端点", "完成：检查右端点"]);
+    assert.equal((await run(["拒绝"])).status, "failed");
+    assert.equal(listeners, 0);
+  } finally { await workflows.dispose(); await subagents.dispose(); }
+});
+
+test("failed definition registration remains invisible to snapshots and shutdown waits for a pending save", async () => {
+  const runtime = new FakeWorkflowRuntime(), permission = new PermissionPolicy("fail-closed");
+  const subagents = new SubagentService({ coordination: new FakeCoordination(runtime), runtime, permission });
+  let begin!: () => void, fail!: (reason: Error) => void;
+  const entered = new Promise<void>(resolve => { begin = resolve; });
+  const gate = new Promise<void>((_, reject) => { fail = reject; });
+  const workflow = new WorkflowService({ runtime, subagents, permission, persistence: {
+    load: async () => undefined, save: async () => { begin(); await gate; },
+  } });
+  const registration = workflow.register({ id: "draft", revision: 1, name: "合成草案", mode: "prompt-chaining",
+    inputSchema: { type: "object" }, outputSchema: { type: "object" }, steps: [{ id: "s", kind: "prompt", prompt: "测试" }] });
+  await entered;
+  const during = workflow.snapshot();
+  let ended = false;
+  const closing = workflow.dispose().then(() => { ended = true; });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const early = ended;
+  const rejected = assert.rejects(registration, /fixture definition/);
+  fail(new Error("fixture definition save"));
+  await rejected; await closing; await subagents.dispose();
+  assert.deepEqual(during.definitions, []);
+  assert.deepEqual(workflow.snapshot().definitions, []);
+  assert.equal(workflow.snapshot().revision, 0);
+  assert.equal(early, false);
+});

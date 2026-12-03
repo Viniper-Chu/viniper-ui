@@ -1,3 +1,5 @@
+import { errorMessage } from "../../core/runtime-error-contracts";
+import { stripVTControlCharacters } from "node:util";
 import { ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { createWriteStream } from "node:fs";
 import { mkdir, open, readFile, realpath, stat } from "node:fs/promises";
@@ -320,7 +322,7 @@ export class WindowsProcessHost implements TerminalProcessHost {
         executionId: request.executionId,
         sequence: ++state.sequence,
         stream,
-        text: stripAnsi(chunk.toString("utf8")).slice(-MAX_OUTPUT_BYTES),
+        text: stripVTControlCharacters(chunk.toString("utf8")).slice(-MAX_OUTPUT_BYTES),
         timestamp: this.now(),
       };
       for (const listener of state.listeners) listener(projected);
@@ -424,7 +426,7 @@ export class WindowsProcessHost implements TerminalProcessHost {
       offset,
       bytes,
       totalBytes,
-      text: stripAnsi(buffer.subarray(0, bytes).toString("utf8")),
+      text: stripVTControlCharacters(buffer.subarray(0, bytes).toString("utf8")),
       nextOffset,
       truncated: nextOffset !== null,
       complete: record.status !== "running" && nextOffset === null,
@@ -561,7 +563,7 @@ class OutputCapture {
       this.tail,
     ]);
     return {
-      preview: stripAnsi(raw.toString("utf8")),
+      preview: stripVTControlCharacters(raw.toString("utf8")),
       totalBytes: this.totalBytes,
       truncated,
       ref: `terminal-output://${executionId}/${stream}`,
@@ -867,14 +869,6 @@ function powerShellLiteral(value: string): string {
   return value.replace(/'/gu, "''");
 }
 
-function stripAnsi(value: string): string {
-  return value.replace(/[\u001B\u009B](?:\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/gu, "");
-}
-
 function assertInternalId(value: string, label: string): void {
   if (!/^[A-Za-z0-9._-]+$/u.test(value)) throw new Error(`${label} 不是受管内部标识。`);
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

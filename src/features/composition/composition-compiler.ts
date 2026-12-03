@@ -1,3 +1,4 @@
+import { cloneJson } from "../../core/json-snapshot";
 import {
   CapabilityDefinition,
   CompositionCompileInput,
@@ -47,7 +48,7 @@ export class CompositionCompiler {
 
   register(definition: CapabilityDefinition): () => void {
     if (this.definitions.has(definition.id)) throw new Error(`能力 '${definition.id}' 已注册。`);
-    this.definitions.set(definition.id, clone(definition));
+    this.definitions.set(definition.id, cloneJson(definition));
     this.revision += 1;
     return () => {
       if (this.definitions.delete(definition.id)) this.revision += 1;
@@ -62,15 +63,15 @@ export class CompositionCompiler {
 
   restoreCustomPreset(name: string): CustomCompositionPreset | undefined {
     const preset = this.customPresets.get(name);
-    return preset ? clone(preset) : undefined;
+    return preset ? cloneJson(preset) : undefined;
   }
 
   listDefinitions(): CapabilityDefinition[] {
-    return [...this.definitions.values()].map(clone);
+    return [...this.definitions.values()].map(cloneJson);
   }
 
   listCustomPresets(): CustomCompositionPreset[] {
-    return [...this.customPresets.values()].map(clone);
+    return [...this.customPresets.values()].map(cloneJson);
   }
 
   compile(input: CompositionCompileInput): CompositionPlan {
@@ -235,8 +236,4 @@ function addEdge(from: string, to: string, edges: Map<string, Set<string>>, inde
 
 function unique(ids: string[]): string[] {
   return [...new Set(ids)];
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
 }

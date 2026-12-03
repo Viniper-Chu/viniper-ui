@@ -1,7 +1,5 @@
-import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
-import { dirname, isAbsolute, join, relative } from "node:path";
-import { ArchiveDataset, ArchiveFile, ArchiveScope, ImportPreview } from "../../core/cp7-contracts";
+import { isAbsolute } from "node:path";
+import { ArchiveDataset, ArchiveFile, ArchiveScope, ImportPreview, TransferFiles } from "../../core/cp7-contracts";
 
 export interface ArchiveRepository {
   exportData(scope: ArchiveScope): Promise<ArchiveDataset>;
@@ -10,7 +8,7 @@ export interface ArchiveRepository {
 }
 
 export interface DataTransferServiceOptions {
-  dataRoot: string;
+  files: TransferFiles;
   repository: ArchiveRepository;
 }
 
@@ -28,22 +26,22 @@ export class DataTransferService {
       artifactRefs: artifacts.map((artifact) => artifact.ref),
     };
     const archive: ArchiveFile = { manifest, data };
-    await atomicJsonWrite(input.targetPath, archive);
+    await this.options.files.publishText(input.targetPath, JSON.stringify(archive, null, 2));
     return { path: input.targetPath, manifest };
   }
 
   async stageImport(sourcePath: string): Promise<{ stagingId: string; path: string }> {
-    const stagingId = randomUUID();
-    const path = join(this.options.dataRoot, "transfer", "staging", `${stagingId}.vharchive.json`);
-    await mkdir(dirname(path), { recursive: true });
-    await copyFile(sourcePath, path);
-    return { stagingId, path };
+    return this.options.files.stageArchive(sourcePath);
   }
 
   async previewImport(stagingId: string): Promise<ImportPreview> {
     const parsed = await this.readStaged(stagingId);
     if (!parsed.ok) return parsed.preview;
-    const result = await this.options.repository.previewMerge(parsed.archive.data);
+    return this.previewData(parsed.archive.data);
+  }
+
+  private async previewData(data: ArchiveDataset): Promise<ImportPreview> {
+    const result = await this.options.repository.previewMerge(data);
     return { ok: true, schemaVersion: 1, additions: result.additions, conflicts: result.conflicts, errors: [] };
   }
 
@@ -51,23 +49,21 @@ export class DataTransferService {
     if (!confirmed) throw new Error("IMPORT_CONFIRM_REQUIRED");
     const parsed = await this.readStaged(stagingId);
     if (!parsed.ok) throw new Error(parsed.preview.errors.join("; ") || "归档校验失败。");
-    const preview = await this.previewImport(stagingId);
-    if (!preview.ok) throw new Error(preview.errors.join("; ") || "归档校验失败。");
+    const preview = await this.previewData(parsed.archive.data);
     await this.options.repository.merge(parsed.archive.data);
     return preview;
   }
 
   async discardStaging(stagingId: string): Promise<void> {
-    await rm(join(this.options.dataRoot, "transfer", "staging", `${stagingId}.vharchive.json`), { force: true });
+    await this.options.files.discardStaged(stagingId);
   }
 
   private async readStaged(stagingId: string): Promise<
     | { ok: true; archive: ArchiveFile }
     | { ok: false; preview: ImportPreview }
   > {
-    const path = join(this.options.dataRoot, "transfer", "staging", `${stagingId}.vharchive.json`);
     try {
-      const archive = JSON.parse(await readFile(path, "utf8")) as ArchiveFile;
+      const archive = JSON.parse(await this.options.files.readStaged(stagingId)) as ArchiveFile;
       const errors = validateArchive(archive);
       if (errors.length > 0) return { ok: false, preview: { ok: false, additions: 0, conflicts: [], errors } };
       return { ok: true, archive };
@@ -109,11 +105,4 @@ function stripSensitive(value: unknown): unknown {
     output[key] = stripSensitive(item);
   }
   return output;
-}
-
-async function atomicJsonWrite(path: string, value: unknown): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  const temp = `${path}.${randomUUID()}.tmp`;
-  await writeFile(temp, JSON.stringify(value, null, 2), { encoding: "utf8", flag: "wx" });
-  await rename(temp, path).catch(async (error) => { await rm(temp, { force: true }); throw error; });
 }

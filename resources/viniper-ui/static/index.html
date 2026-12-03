@@ -12,6 +12,7 @@
       src="/static/conversation-markdown.js?v=__APP_VERSION__"
       defer
     ></script>
+    <script src="/static/sse-framing.js?v=__APP_VERSION__" defer></script>
     <script src="/static/agent-stream.js?v=__APP_VERSION__" defer></script>
     <script type="module" src="/static/v2/app.js?v=__APP_VERSION__"></script>
   </head>
@@ -395,6 +396,7 @@
               </section>
               <section id="instruction-settings" class="settings-section" role="tabpanel" aria-labelledby="instruction-tab" hidden>
                 <label class="field instruction-field" data-pref="长期协作规则" data-alias="指令 AGENTS.md AGENT.md"><span>适用于所有任务</span><textarea name="instructions" rows="10" aria-label="长期协作规则" placeholder="输入适用于所有任务的协作约定…"></textarea></label>
+                <section id="instruction-conflict" class="edit-conflict" hidden></section>
               </section>
             </fieldset>
           </div>
@@ -424,6 +426,11 @@
       </div>
       <div id="navigator-list" class="navigator-list" role="listbox" aria-labelledby="navigator-title"></div>
     </dialog>
+    <template id="version-review">
+      <h3></h3><pre></pre>
+      <div><button type="button" class="text-button" data-version-choice="saved"></button>
+      <button type="button" class="secondary-button" data-version-choice="draft">保留草稿继续编辑</button></div>
+    </template>
     <dialog id="dialog" aria-labelledby="dialog-title">
       <form method="dialog">
         <div class="dialog-heading">

@@ -76,3 +76,11 @@ export interface GitService {
   createWorktree(repoRoot: string, path: string, branch: string): Promise<GitWorktreeResult>;
   removeWorktree(repoRoot: string, path: string): Promise<GitWorktreeResult>;
 }
+
+export function uniqueRelativePaths(paths: string[]): string[] {
+  return [...new Set(paths.map(normalizeRelative).filter(Boolean))];
+}
+
+function normalizeRelative(path: string): string {
+  return path.trim().replaceAll("\\", "/").replace(/^\.\//u, "").replace(/^\/+|\/+$/gu, "");
+}

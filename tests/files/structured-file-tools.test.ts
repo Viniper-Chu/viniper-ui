@@ -1,3 +1,4 @@
+import { NodeAgentFiles } from "../../src/platform/filesystem/node-agent-files";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
@@ -54,7 +55,7 @@ with ZipFile(root/'中文 文档.docx','w') as z:
     assert.equal((await call("docx.replace", { path: docx, paragraph: 2, expect: "已确认", old_text: "已确认", new_text: "审核已经完成" })).result.isError, true);
     assert.deepEqual(await readFile(docx), unchanged);
     const before = await readFile(docx);
-    const plainWrite = createFileTools({ open: async (path) => ({ ok: true, path }) }).find((tool) => tool.name === "file.write")!;
+    const plainWrite = createFileTools({ open: async (path) => ({ ok: true, path }) }, new NodeAgentFiles()).find((tool) => tool.name === "file.write")!;
     assert.equal((await plainWrite.execute({ id: "wrong-format", name: plainWrite.name, summary: "write", scope: "computer", readOnly: false, input: { path: docx, content: "bad text", mode: "replace" } }, context)).isError, true);
     assert.deepEqual(await readFile(docx), before);
     assert.equal((await call("docx.edit", { path: docx, paragraph: 1, expect: "wrong", runs: { "0": "bad" } })).result.isError, true);

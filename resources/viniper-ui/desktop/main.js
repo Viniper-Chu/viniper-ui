@@ -6,9 +6,11 @@ const http = require("http");
 const net = require("net");
 const os = require("os");
 const path = require("path");
-const { selectPreviewProfile, statusMatchesProfile } = require("./profile-owner");
+const { selectDesktopProfile, statusMatchesProfile, sharesServerDataDir } = require("./profile-owner");
 const { desktopEnvironment, resolvePython, isLocalNavigation, isExternalNavigation, isTrustedRenderer, stopOwnedProcess } = require("./platform-runtime");
 const { createMacKeychainVault } = require("./mac-keychain-vault");
+const { clearEncryptedRecord, readEncryptedRecords, updateEncryptedRecords } = require("./encrypted-records");
+const { showDiagnostics } = require("./diagnostics-dialog");
 const nativeCredentialVault = process.platform === "darwin" && app.isPackaged
   && fs.existsSync(path.join(process.resourcesPath, "runtime", "bin", "viniper-keychain"))
   ? createMacKeychainVault({ helperPath: path.join(process.resourcesPath, "runtime", "bin", "viniper-keychain"), applicationPath: process.execPath })
@@ -51,22 +53,21 @@ const ICON_PATH = process.platform === "win32"
   ? path.join(APP_ROOT, "static", "assets", "viniper-harness-circuit-node.ico")
   : path.join(APP_ROOT, "static", "assets", "viniper-harness-circuit-node.png");
 const ICON_ASSET_DIR = path.join(APP_ROOT, "static", "assets");
-const BUNDLED_VERSION = readBundledVersion();
-const DESKTOP_PROFILE = String(process.env.VINIPER_UI_PROFILE || DESKTOP_METADATA.viniperProfile || "").trim().toLowerCase();
-const IS_PREVIEW = selectPreviewProfile({
+const BUNDLED_VERSION = readReleaseFile("VERSION");
+const revisionText = readReleaseFile("RELEASE_REVISION");
+const BUNDLED_REVISION = /^\d+$/u.test(revisionText) ? Number(revisionText) : null;
+const ACTIVE_PROFILE_NAME = selectDesktopProfile({
+  requestedProfile: process.env.VINIPER_UI_PROFILE,
   envPreview: process.env.VINIPER_UI_PREVIEW,
   packaged: app.isPackaged,
   execPath: process.execPath,
   metadataProfile: DESKTOP_METADATA.viniperProfile,
   previewMarker: fs.existsSync(path.join(APP_ROOT, "PREVIEW")),
 });
-const IS_STABLE = !IS_PREVIEW && DESKTOP_PROFILE === "stable";
+const IS_PREVIEW = ACTIVE_PROFILE_NAME === "preview";
+const IS_STABLE = ACTIVE_PROFILE_NAME === "stable";
 const IS_WORKSTATION = IS_PREVIEW || IS_STABLE;
-const ACTIVE_PROFILE_NAME = IS_STABLE ? "stable" : IS_PREVIEW ? "preview" : "formal-runtime";
 const ACTIVE_PROFILE = IS_STABLE ? STABLE_PROFILE : IS_PREVIEW ? PREVIEW_PROFILE : {};
-if (IS_PREVIEW) process.env.VINIPER_UI_PREVIEW = "1";
-if (IS_STABLE) process.env.VINIPER_UI_PREVIEW = "0";
-process.env.VINIPER_UI_PROFILE = ACTIVE_PROFILE_NAME;
 const DISPLAY_NAME = String(ACTIVE_PROFILE.product_name || "Viniper");
 const APP_USER_MODEL_ID = String(ACTIVE_PROFILE.app_id || "com.viniper.ui.desktop");
 const TITLEBAR_HEIGHT = 32;
@@ -77,6 +78,7 @@ let splashWindow = null;
 let tray = null;
 let serverProcess = null;
 let serverStopPromise = null;
+let serverReadyPromise = null;
 let isQuitting = false;
 let isStarting = false;
 let stdioBroken = false;
@@ -336,9 +338,9 @@ function markConversationCompleted() {
   if (shouldBadge) setTrayBadge(1);
 }
 
-function readBundledVersion() {
+function readReleaseFile(name) {
   try {
-    return fs.readFileSync(path.join(APP_ROOT, "VERSION"), "utf8").trim();
+    return fs.readFileSync(path.join(APP_ROOT, name), "utf8").trim();
   } catch {
     return "";
   }
@@ -390,15 +392,6 @@ function legacySecureVaultPath() {
   return path.join(appData, "Viniper workstation", "Preview-0.1.0", "secrets.enc.json");
 }
 
-function readEncryptedRecords(filePath) {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
 async function secureStorageAvailable() {
   try {
     if (nativeCredentialVault) return await nativeCredentialVault.available();
@@ -437,6 +430,11 @@ async function encryptSafeValue(value) {
   return encrypted.toString("base64");
 }
 
+function canImportLegacyRecord(current) {
+  // Missing records and historical empty strings are eligible; an explicit clear is null.
+  return current === undefined || current === "";
+}
+
 async function migrateSecureVault(requestedRef) {
   const target = secureVaultPath();
   const source = legacySecureVaultPath();
@@ -444,16 +442,21 @@ async function migrateSecureVault(requestedRef) {
 
   const refs = requestedRef ? [requestedRef] : Object.values(SECRET_REFS_BY_MODE);
   const targetRecords = readEncryptedRecords(target);
+  if (refs.every(ref => !canImportLegacyRecord(targetRecords[ref]))) return;
   const sourceRecords = readEncryptedRecords(source);
-  const missingRefs = refs.filter((ref) => !targetRecords[ref] && typeof sourceRecords[ref] === "string" && sourceRecords[ref]);
+  const missingRefs = refs.filter((ref) => canImportLegacyRecord(targetRecords[ref]) && typeof sourceRecords[ref] === "string" && sourceRecords[ref]);
   if (!missingRefs.length) return;
   if (!await secureStorageAvailable()) return;
 
   // Preserve a narrow encrypted source copy before inspecting target records;
   // an undecryptable target record must not suppress the recovery backup.
   const backup = path.join(app.getPath("userData"), "migration-backups", "secrets.enc.json.source");
-  fs.mkdirSync(path.dirname(backup), { recursive: true });
-  if (!fs.existsSync(backup)) fs.copyFileSync(source, backup);
+  fs.mkdirSync(path.dirname(backup), { recursive: true, mode: 0o700 });
+  try {
+    fs.copyFileSync(source, backup, fs.constants.COPYFILE_EXCL);
+  } catch (error) {
+    if (error.code !== "EEXIST") throw new Error("安全存储迁移备份无法保存。");
+  }
 
   const selected = {};
   for (const ref of missingRefs) {
@@ -472,10 +475,11 @@ async function migrateSecureVault(requestedRef) {
 
   // Only create the workstation-owned vault after at least one record was
   // successfully decrypted and re-encrypted by this host.
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  // A provider save can finish while legacy decryption waits for consent.
-  // Preserve those newer records instead of replacing them with the migration.
-  fs.writeFileSync(target, JSON.stringify({ ...selected, ...readEncryptedRecords(target) }, null, 2), "utf8");
+  updateEncryptedRecords(target, records => {
+    const missing = Object.entries(selected).filter(([ref]) => canImportLegacyRecord(records[ref]));
+    if (!missing.length) return false;
+    for (const [ref, ciphertext] of missing) records[ref] = ciphertext;
+  });
 }
 
 async function readSecureSecret(ref) {
@@ -492,11 +496,10 @@ async function readSecureSecret(ref) {
       // newer concurrent save or any other Agent's encrypted credentials.
       try {
         const migrated = await encryptSafeValue(value);
-        const records = readEncryptedRecords(secureVaultPath());
-        if (records[ref] === encoded) {
+        updateEncryptedRecords(secureVaultPath(), records => {
+          if (records[ref] !== encoded) return false;
           records[ref] = migrated;
-          fs.writeFileSync(secureVaultPath(), JSON.stringify(records, null, 2), { mode: 0o600 });
-        }
+        });
       } catch { /* Keep the original encrypted record if migration fails. */ }
     }
     return String(value || "") || null;
@@ -527,21 +530,14 @@ async function writeSecureSecretRef(ref, value) {
   }
   // Read after encryption: concurrent saves may update another Agent's
   // record while this operation awaits Keychain authorization.
-  const records = readEncryptedRecords(target);
-  if (!secret) {
-    delete records[ref];
-  } else {
-    records[ref] = encoded;
-  }
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.writeFileSync(target, JSON.stringify(records, null, 2), "utf8");
+  if (secret) updateEncryptedRecords(target, records => { records[ref] = encoded; });
+  else clearEncryptedRecord(target, ref);
   return { ok: true, configured: Boolean(secret), length: secret.length };
 }
 
 async function writeSecureSecret(mode, value) {
   const ref = secretRefForMode(mode);
   if (!ref) return {ok:false, configured:false};
-  await migrateSecureVault(ref);
   return writeSecureSecretRef(ref, value);
 }
 
@@ -551,7 +547,7 @@ async function clearSecureSecret(mode) {
 
 function secureSecretMetadata(ref) {
   const current = readEncryptedRecords(secureVaultPath())[ref];
-  const legacy = current ? null : readEncryptedRecords(legacySecureVaultPath())[ref];
+  const legacy = canImportLegacyRecord(current) ? readEncryptedRecords(legacySecureVaultPath())[ref] : null;
   const configured = typeof (current || legacy) === "string" && Boolean(current || legacy);
   return { configured, access: configured ? (current ? "not-checked" : "migration-required") : "not-configured" };
 }
@@ -862,20 +858,12 @@ async function requestReadiness(timeoutMs = SERVER_STATUS_PROBE_TIMEOUT_MS) {
   return requestJson("/api/readiness", timeoutMs);
 }
 
-async function waitForServer(timeoutMs = 30000) {
-  const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    const status = await requestReadiness();
-    if (status) return status;
-    await new Promise((resolve) => setTimeout(resolve, 500));
-  }
-  return null;
-}
-
 function expectedServerOwner() {
   return {
     preview: IS_PREVIEW,
     activeProfile: ACTIVE_PROFILE_NAME,
+    version: BUNDLED_VERSION,
+    releaseRevision: BUNDLED_REVISION,
     productName: DISPLAY_NAME,
     dataDir: app.getPath("userData"),
   };
@@ -885,11 +873,11 @@ function serverStatusIsOwned(status) {
   return statusMatchesProfile(status, expectedServerOwner());
 }
 
-async function waitForOwnedServer(timeoutMs = 30000) {
+async function waitForOwnedServer(owned, timeoutMs = 30000) {
   const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
+  while (!isQuitting && serverProcess === owned && Date.now() - started < timeoutMs) {
     const status = await requestReadiness();
-    if (serverStatusIsOwned(status)) return status;
+    if (serverStatusIsOwned(status) && serverProcess === owned) return status;
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
   return null;
@@ -959,16 +947,18 @@ async function startServerProcess() {
     VINIPER_UI_OPEN_BROWSER: "0",
     VINIPER_UI_DESKTOP: "1",
     VINIPER_UI_PORT: String(port),
+    VINIPER_UI_PROFILE: ACTIVE_PROFILE_NAME,
+    VINIPER_UI_PREVIEW: IS_PREVIEW ? "1" : "0",
+    VINIPER_UI_DATA_DIR: app.getPath("userData"),
     VINIPER_HOST_SECRET_BROKER_PORT: String(brokerAddress?.port || ""),
     VINIPER_HOST_SECRET_BROKER_TOKEN: secretBrokerToken,
   };
+  if (BUNDLED_VERSION) env.VINIPER_UI_VERSION = BUNDLED_VERSION;
+  if (BUNDLED_REVISION !== null) env.VINIPER_UI_RELEASE_REVISION = String(BUNDLED_REVISION);
   if (app.isPackaged) {
     env.VINIPER_UI_DESKTOP_EXE = process.execPath;
   }
   if (IS_WORKSTATION) {
-    env.VINIPER_UI_PROFILE = ACTIVE_PROFILE_NAME;
-    env.VINIPER_UI_PREVIEW = IS_PREVIEW ? "1" : "0";
-    env.VINIPER_UI_DATA_DIR = app.getPath("userData");
     env.VINIPER_UI_RELEASE_STAGE = IS_PREVIEW ? "preview" : "stable";
     env.VINIPER_UI_ASSET_VERSION = `${BUNDLED_VERSION || "dev"}-${ACTIVE_PROFILE_NAME}-${Date.now()}`;
   }
@@ -988,34 +978,38 @@ async function startServerProcess() {
   owned.on("exit", (code) => {
     if (serverProcess !== owned) return;
     serverProcess = null;
-    if (isQuitting) return;
+    if (isQuitting || serverReadyPromise) return;
     safeMainLog("log", `[${DISPLAY_NAME}] Server exited (code=${code}), restarting in 2s...`);
-    setTimeout(async () => {
-      if (isQuitting || serverProcess) return;
-      try {
-        await startServerProcess();
-        await waitForServer(30000);
-        if (mainWindow) mainWindow.loadURL(localUrl());
-      } catch {
-        safeMainLog("error", `[${DISPLAY_NAME}] Server auto-restart failed.`);
-      }
+    setTimeout(() => {
+      if (!isQuitting && !serverProcess && !serverReadyPromise) void restartServer(false);
     }, 2000);
   });
 }
 
-async function ensureServer() {
-  const existing = await waitForServer(1200);
-  const existingOwned = serverStatusIsOwned(existing);
-  if (existingOwned && (!BUNDLED_VERSION || existing.version === BUNDLED_VERSION)) return true;
-  if (existing) {
-    await stopServerProcess();
-    port = await findOpenPort(port + 1);
+async function connectServer(forceRestart) {
+  if (isQuitting) return false;
+  if (forceRestart) await stopServerProcess();
+  if (isQuitting) return false;
+  const existing = await requestReadiness();
+  if (isQuitting) return false;
+  if (serverStatusIsOwned(existing)) return true;
+  if (existing && sharesServerDataDir(existing, app.getPath("userData"))) {
+    throw new Error("另一个版本或配置的 Viniper 正在使用当前数据目录。请先退出那个实例，再重试。");
   }
   await stopServerProcess();
-  port = await findOpenPort(port);
+  if (isQuitting) return false;
+  port = await findOpenPort(existing ? port + 1 : port);
+  if (isQuitting) return false;
   await startServerProcess();
-  const started = await waitForOwnedServer(30000);
-  return Boolean(started && (!BUNDLED_VERSION || started.version === BUNDLED_VERSION));
+  if (!serverProcess || isQuitting) return false;
+  return Boolean(await waitForOwnedServer(serverProcess));
+}
+
+function ensureServer(forceRestart = false) {
+  if (!serverReadyPromise) {
+    serverReadyPromise = connectServer(forceRestart).finally(() => { serverReadyPromise = null; });
+  }
+  return serverReadyPromise;
 }
 
 async function createMainWindow() {
@@ -1035,7 +1029,7 @@ async function createMainWindow() {
     isStarting = false;
     dialog.showErrorBox(
       `${DISPLAY_NAME} 启动失败`,
-      `本地服务没有在 ${port} 端口就绪。请确认 Python 3、requirements.txt 依赖和 Claude Code 已安装。`
+      `当前版本的本地服务未在 ${port} 端口就绪。请检查应用的 Python 运行环境。`
     );
     return;
   }
@@ -1122,23 +1116,17 @@ function showMainWindow() {
   sendWindowState();
 }
 
-async function restartServer() {
-  if (isQuitting) return;
-  await stopServerProcess();
-  if (isQuitting) return;
-  const ready = await waitForServer(1200);
-  if (isQuitting) return;
-  if (ready) {
-    if (mainWindow) mainWindow.reload();
-    return;
-  }
+async function restartServer(forceRestart = true) {
+  if (isQuitting || serverReadyPromise) return;
   try {
-    await startServerProcess();
+    const ready = await ensureServer(forceRestart);
     if (isQuitting) return;
-    await waitForServer(30000);
-    if (!isQuitting && mainWindow) mainWindow.loadURL(localUrl());
+    if (!ready) throw new Error("当前版本的本地服务未就绪。");
+    if (mainWindow && !mainWindow.isDestroyed()) await mainWindow.loadURL(localUrl());
   } catch (error) {
-    dialog.showErrorBox(`${DISPLAY_NAME} 重启失败`, error.message);
+    if (isQuitting) return;
+    if (forceRestart) dialog.showErrorBox(`${DISPLAY_NAME} 重启失败`, error.message);
+    else safeMainLog("error", `[${DISPLAY_NAME}] 本地服务恢复失败：${error.message}`);
   }
 }
 
@@ -1154,21 +1142,6 @@ function stopServerProcess() {
     throw error;
   }).finally(() => { serverStopPromise = null; });
   return serverStopPromise;
-}
-
-async function runDiagnosticsDialog() {
-  const diagnostics = await requestJson("/api/diagnostics", 5000);
-  if (!diagnostics) {
-    dialog.showErrorBox(`${DISPLAY_NAME} 自检失败`, "无法连接本地服务。");
-    return;
-  }
-  const lines = diagnostics.checks.map((item) => `${item.ok ? "✓" : "×"} ${item.label}: ${item.detail || ""}`);
-  dialog.showMessageBox(mainWindow || undefined, {
-    type: diagnostics.ok ? "info" : "warning",
-    title: `${DISPLAY_NAME} 自检`,
-    message: diagnostics.ok ? "自检通过" : "有项目需要处理",
-    detail: lines.join("\n")
-  });
 }
 
 function createTray() {
@@ -1198,9 +1171,9 @@ function updateTrayMenu() {
     { type: "separator" },
     { label: "设置", click: openSettingsWindow },
     { type: "separator" },
-    { label: "运行自检", click: runDiagnosticsDialog },
+    { label: "运行自检", click: () => showDiagnostics(dialog, mainWindow || undefined, localUrl(), DISPLAY_NAME) },
     { label: "打开数据目录", click: () => shell.openPath(app.getPath("userData")) },
-    { label: "重启本地服务", click: restartServer },
+    { label: "重启本地服务", click: () => restartServer() },
     { type: "separator" },
     {
       label: "退出",

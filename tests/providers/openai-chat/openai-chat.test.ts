@@ -253,3 +253,17 @@ test("length termination rejects even a syntactically closed tool payload", asyn
   const call = events.find(e => e.kind === "tool-call.completed");
   assert.equal(call?.kind === "tool-call.completed" && call.call.argumentsError, "output-limit");
 });
+
+test("completed tool recovery preserves punctuation inside quoted argument values", async () => {
+  const raw = '{"topic":"甲,}乙,]丙",}';
+  await withProtocolFake((_, index) => index === 0 ? [
+    { data: { choices: [{ delta: { tool_calls: [{ id: "repair", function: { name: "demo.inspect", arguments: raw } }] } }] } },
+  ] : [{ data: { choices: [{ delta: { content: "完成" } }] } }], async endpoint => {
+    const profile = testProfile("openai-chat", endpoint);
+    const outcome = await runProtocolToolLoop(new OpenAIChatProvider(providerOptions(profile)), protocolRequest(profile));
+    const event = outcome.projected.find(e => e.kind === "tool-call.completed");
+    assert.ok(event?.kind === "tool-call.completed");
+    assert.equal(event.call.arguments.topic, "甲,}乙,]丙");
+    assert.deepEqual(outcome.executedCallIds, ["repair"]);
+  });
+});

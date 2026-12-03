@@ -27,7 +27,10 @@
     "files": [
       "main.js",
       "profile-owner.js",
+      "diagnostics-dialog.js",
+      "encrypted-records.js",
       "platform-runtime.js",
+      "mac-keychain-vault.js",
       "preload.js",
       "package.json",
       "build/**/*"
@@ -38,16 +41,27 @@
         "to": "viniper-ui",
         "filter": [
           "static/**",
-          "scripts/**",
           "harness-runtime/**",
           "server.py",
           "harness_application_port.py",
+          "harness_turn_transport.py",
           "harness_runtime_bridge.js",
           "harness_usage_projection.js",
           "harness_provider_boundary.js",
           "agent_instructions.py",
+          "atomic_file.py",
+          "attachment_store.py",
+          "direct_turns.py",
+          "session_snapshot_store.py",
+          "native_session_removal.py",
+          "legacy_harness_history.py",
+          "session_views.py",
+          "live_assistant_transcript.py",
           "goal_service.py",
+          "discussion.py",
+          "math_review.py",
           "schedule_host.py",
+          "schedule_admissions.py",
           "agent_queue.py",
           "agent_run_coordinator.py",
           "context_lifecycle.py",
@@ -56,7 +70,11 @@
           "model_catalog.py",
           "local_agent_contract.py",
           "local_request_guard.py",
+          "diagnostic_report.py",
           "daily_usage.py",
+          "token_counters.py",
+          "turn_usage.py",
+          "usage_records.py",
           "native_project_browser.py",
           "update_manager.py",
           "skill_sync.py",
@@ -64,13 +82,20 @@
           "requirements.txt",
           "VERSION",
           "RELEASE_REVISION",
+          "skills-lock.json",
+          "update_source.json"
+        ]
+      },
+      {
+        "from": "..",
+        "to": "viniper-ui",
+        "filter": [
+          "scripts/**",
           "README.md",
           "LICENSE",
-          "skills-lock.json",
           "start.bat",
           "launch_frontend.ps1",
-          "restart_server.ps1",
-          "update_source.json"
+          "restart_server.ps1"
         ]
       }
     ],

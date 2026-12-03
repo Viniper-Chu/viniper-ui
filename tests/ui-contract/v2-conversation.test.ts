@@ -7,7 +7,7 @@ function renderer(){
  const requests:any[]=[];
  const ctx=vm.createContext({URLSearchParams,console,atob,fetch:async(path:string,options:any)=>{requests.push({path,...options});return {ok:true,json:async()=>({ok:true})};}});
  for(const file of ['vendor/markdown-it.js','vendor/katex/katex.min.js','conversation-markdown.js'])vm.runInContext(readFileSync(`resources/viniper-ui/static/${file}`,'utf8'),ctx);
- for(const file of ['api','icons','conversation']){
+ for(const file of ['api','icons','file-actions','queue','conversation']){
   const source=readFileSync(`resources/viniper-ui/static/v2/${file}.js`,'utf8').replace(/^import .*;\s*$/gm,'').replace(/\bexport /g,'');
   vm.runInContext(source,ctx);
  }

@@ -1,9 +1,10 @@
+import { prepareCheckoutOutputs } from "./lib/build-checkout.mjs";
 import { spawnSync } from "node:child_process";
 import { access, chmod, cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
-import { stageLegacyUi } from "./stage-legacy-ui.mjs";
+import { requireHarnessBuild, stageLegacyUi } from "./stage-legacy-ui.mjs";
 import { designatedRequirement, loadMacSigningConfiguration, signMacApplication, verifyMacSignature } from "./lib/macos-signing.mjs";
 import { prepareMacCredentialHelper } from "./lib/macos-keychain-helper.mjs";
 
@@ -12,6 +13,8 @@ const { MAC_PYTHON_MINIMUM } = createRequire(import.meta.url)("../resources/vini
 const product = "Viniper";
 const appId = "com.viniper.workstation";
 if (process.platform !== "darwin" || process.arch !== "arm64") throw new Error("macOS 打包目前需要 Apple Silicon Mac。");
+
+await prepareCheckoutOutputs(process.argv.includes("--build"));
 const localRepair = process.argv.includes("--local-repair-adhoc");
 const signingConfiguration = localRepair ? null : await loadMacSigningConfiguration();
 const metadata = JSON.parse(await readFile(join(repositoryRoot, "package.json"), "utf8"));
@@ -24,7 +27,7 @@ const contents = join(appPath, "Contents");
 const resources = join(contents, "Resources");
 const electronApp = join(repositoryRoot, "node_modules", "electron", "dist", "Electron.app");
 await access(join(electronApp, "Contents", "MacOS", "Electron"));
-await access(join(repositoryRoot, "dist", "src", "platform", "desktop", "main.js"));
+await requireHarnessBuild(repositoryRoot);
 await mkdir(output, { recursive: true });
 await mkdir(residue, { recursive: true });
 
@@ -38,7 +41,6 @@ run("/usr/bin/ditto", [electronApp, appPath]);
 await rename(join(contents, "MacOS", "Electron"), join(contents, "MacOS", product));
 const staged = await stageLegacyUi({ repositoryRoot, stagePortable: residue, desktopProfile: "stable" });
 await cp(join(residue, "resources"), resources, { recursive: true });
-await cp(join(repositoryRoot, "resources", "viniper-ui", "desktop", "platform-runtime.js"), join(resources, "app", "platform-runtime.js"));
 await writeFile(join(resources, "app", "package.json"), `${JSON.stringify({
   name: "viniper-workstation", version: metadata.version, private: true,
   main: "main.js", viniperProfile: "stable", releaseStage: "Local macOS",

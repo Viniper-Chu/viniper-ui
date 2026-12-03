@@ -2,6 +2,7 @@
 
 import copy
 import json
+import re
 from pathlib import Path
 
 
@@ -11,6 +12,51 @@ PROVIDER_MODEL_ALIASES = CATALOG["provider_model_aliases"]
 OFFICIAL_DEEPSEEK_ENDPOINTS = {"https://api.deepseek.com", "https://api.deepseek.com/v1",
                               "https://api.deepseek.com/chat/completions", "https://api.deepseek.com/v1/chat/completions",
                               "https://api.deepseek.com/anthropic", "https://api.deepseek.com/anthropic/v1/messages"}
+
+
+_SERVICE_MODEL_ID = re.compile(r"[^\s:]{1,180}")
+_MAX_REGISTERED_MODELS = 80
+
+
+class ServiceModelConflict(ValueError):
+    def __init__(self, current):
+        super().__init__("模型列表已在其他位置修改，请核对已保存的版本。")
+        self.current = list(current)
+
+
+def _service_model_ids(value, *, strict):
+    if not isinstance(value, list):
+        if strict:
+            raise ValueError("模型列表必须是数组")
+        return []
+    valid = [model for model in value if isinstance(model, str) and _SERVICE_MODEL_ID.fullmatch(model)]
+    if strict and len(valid) != len(value):
+        raise ValueError("请填写有效的模型 ID，每行一个")
+    return list(dict.fromkeys(valid))
+
+
+def registered_service_models(raw, services):
+    if not isinstance(raw, dict):
+        return {}
+    return {key: _service_model_ids(value, strict=False) for key, value in raw.items()
+            if key in services and isinstance(value, list)}
+
+
+def reconcile_service_models(current, requested, original):
+    if isinstance(requested, list) and len(requested) > _MAX_REGISTERED_MODELS:
+        raise ValueError("每个服务最多注册 80 个模型")
+    desired = _service_model_ids(requested, strict=True)
+    baseline = _service_model_ids(original, strict=True)
+    if desired == current or desired == baseline:
+        return current
+    if current == baseline:
+        return desired
+    # Appends commute without changing the order already saved by the other editor.
+    if current[:len(baseline)] == baseline and desired[:len(baseline)] == baseline:
+        merged = list(dict.fromkeys([*current, *desired[len(baseline):]]))
+        if len(merged) <= _MAX_REGISTERED_MODELS:
+            return merged
+    raise ServiceModelConflict(current)
 
 
 def capacity_provider_id(provider):

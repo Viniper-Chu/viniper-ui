@@ -1,6 +1,7 @@
 """Offline Application Port envelope tests; no provider or desktop process."""
 
 import asyncio
+import tempfile
 import sys
 import unittest
 from pathlib import Path
@@ -88,6 +89,70 @@ class FixturePort(port_module.HarnessApplicationPort):
 
 
 class IdleDeadlineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_source_bridge_waits_for_a_published_directory_before_sending_the_request(self):
+        residue = Path(__file__).resolve().parents[2] / "codex/运行残留"
+        residue.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=residue, prefix="source-publish-") as tmp:
+            root = Path(tmp)
+            ui = root / "resources/viniper-ui"
+            ui.mkdir(parents=True)
+            (root / "dist").mkdir()
+            (root / "scripts").mkdir()
+            (root / "scripts/build.mjs").touch()
+            bridge = ui / "harness_runtime_bridge.js"
+            bridge.write_text("""
+const fs=require('node:fs');
+fs.appendFileSync('boots','b');
+require('./harness-runtime/current.js');
+console.log(JSON.stringify({type:'bridge.ready'}));
+require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+  const command=JSON.parse(line);
+  fs.appendFileSync('requests',command.op+'\\n');
+  console.log(JSON.stringify({type:'control.response',request_id:command.request_id,ok:true,data:{published:true}}));
+});
+""")
+            port = port_module.HarnessApplicationPort(runtime_script=bridge, runtime_data_root=root / "data")
+            request = asyncio.create_task(port.control("harness.snapshot"))
+            try:
+                async with asyncio.timeout(6):
+                    while not (ui / "boots").exists():
+                        await asyncio.sleep(.02)
+                    # The missing generation actually exited before its replacement is published.
+                    while port._bridge_process is not None and port._bridge_process.returncode is None:
+                        await asyncio.sleep(.02)
+                    stage = ui / "candidate"
+                    stage.mkdir()
+                    (stage / "current.js").touch()
+                    stage.rename(ui / "harness-runtime")
+                    self.assertEqual(await request, {"published":True})
+                self.assertEqual((ui / "boots").read_text(), "bb")
+                self.assertEqual((ui / "requests").read_text().splitlines(), ["harness.snapshot"])
+                await port.shutdown()
+                # A genuinely broken, unchanged generation fails without retrying.
+                (ui / "harness-runtime/current.js").unlink()
+                with self.assertRaises(RuntimeError):
+                    await asyncio.wait_for(port.control("harness.snapshot"), 2)
+                self.assertEqual((ui / "boots").read_text(), "bbb")
+            finally:
+                if not request.done():
+                    request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+                await port.shutdown()
+
+    async def test_terminal_failures_release_without_cancelling_a_finished_run(self):
+        for kind in ("runtime.failed", "bridge.failed"):
+            sid = "failed-turn"
+            port = FixturePort({sid: [(0, {"type": kind, "native_session_id": sid, "message": "fixture storage failure"})]})
+            try:
+                with self.assertRaisesRegex(RuntimeError, "fixture storage failure"):
+                    await port.collect(sid)
+                self.assertFalse(port.active_run(sid))
+                self.assertEqual(port.cancelled, [])
+                port.scripts[sid] = [(0, completed(sid))]
+                self.assertEqual((await port.collect(sid))[-1]["type"], "runtime.completed")
+            finally:
+                await port.close_fixture()
+
     async def test_local_image_stream_has_bounded_prefill_and_real_output_activity(self):
         sid = "image-stream"
         port = FixturePort({sid: [

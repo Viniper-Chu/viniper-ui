@@ -1,39 +1,16 @@
-import { access, cp, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-const LEGACY_RUNTIME_FILES = [
-  "agent_instructions.py",
-  "goal_service.py",
-  "discussion.py",
-  "math_review.py",
-  "schedule_host.py",
-  "agent_queue.py",
-  "agent_run_coordinator.py",
-  "context_lifecycle.py",
-  "context_usage.py",
-  "model-capabilities.json",
-  "model_catalog.py",
-  "local_request_guard.py",
-  "local_agent_contract.py",
-  "daily_usage.py",
-  "harness_application_port.py",
-  "harness_provider_boundary.js",
-  "harness_runtime_bridge.js",
-  "harness_usage_projection.js",
-  "native_project_browser.py",
-  "profiles.json",
-  "requirements.txt",
-  "server.py",
-  "skill_sync.py",
-  "skills-lock.json",
-  "update_source.json",
-  "update_manager.py",
-  "VERSION",
-  "RELEASE_REVISION",
-];
+export async function requireHarnessBuild(repositoryRoot) {
+  await access(join(repositoryRoot, "dist/src/platform/bootstrap/create-harness-application.js"));
+}
 
-const LEGACY_RUNTIME_DIRS = ["static", "harness-runtime"];
-const DESKTOP_FILES = ["main.js", "preload.js", "profile-owner.js", "platform-runtime.js", "mac-keychain-vault.js"];
+export async function copyCompiledHarness(repositoryRoot, runtimeRoot) {
+  const source = join(repositoryRoot, "dist", "src");
+  const destination = join(runtimeRoot, "dist", "src");
+  await cp(source, destination, { recursive: true });
+  return destination;
+}
 
 /**
  * Stage the workstation static renderer and its HTTP/Application Port
@@ -45,21 +22,33 @@ export async function stageLegacyUi({ repositoryRoot, stagePortable, desktopProf
   const sourceRoot = join(repositoryRoot, "resources", "viniper-ui");
   await access(join(sourceRoot, "static", "index.html"));
   await access(join(sourceRoot, "server.py"));
-  await access(join(repositoryRoot, "dist", "src"));
+  await requireHarnessBuild(repositoryRoot);
 
   const appRoot = join(stagePortable, "resources", "app");
   const runtimeRoot = join(stagePortable, "resources", "viniper-ui");
   await mkdir(appRoot, { recursive: true });
   await mkdir(runtimeRoot, { recursive: true });
 
-  for (const directory of LEGACY_RUNTIME_DIRS) {
-    await cp(join(sourceRoot, directory), join(runtimeRoot, directory), { recursive: true, force: true });
+  const desktopPackage = JSON.parse(await readFile(join(sourceRoot, "desktop", "package.json"), "utf8"));
+  const runtimeFiles = desktopPackage.build.extraResources.find(group =>
+    group.from === ".." && group.to === "viniper-ui" && group.filter.includes("server.py"));
+  if (!runtimeFiles) throw new Error("Desktop package has no Python host resource group.");
+  for (const pattern of runtimeFiles.filter) {
+    const directory = pattern.endsWith("/**");
+    const name = directory ? pattern.slice(0, -3) : pattern;
+    if (!/^[\w.-]+$/u.test(name) || name === ".." || name === ".") {
+      throw new Error(`Unsupported desktop runtime resource: ${pattern}`);
+    }
+    const source = join(sourceRoot, name);
+    await cp(source, join(runtimeRoot, name), {
+      recursive: directory,
+      // The compiled tree below comes from the newest build, even if a
+      // development runtime copy still contains an older version.
+      filter: path => path !== join(sourceRoot, "harness-runtime", "dist", "src"),
+    });
   }
-  for (const file of LEGACY_RUNTIME_FILES) {
-    await cp(join(sourceRoot, file), join(runtimeRoot, file), { force: true });
-  }
-  for (const file of DESKTOP_FILES) {
-    await cp(join(sourceRoot, "desktop", file), join(appRoot, file), { force: true });
+  for (const file of desktopPackage.build.files.filter(file => file.endsWith(".js"))) {
+    await cp(join(sourceRoot, "desktop", file), join(appRoot, file));
   }
 
   // The packaged desktop shell uses this explicit profile marker instead of
@@ -79,17 +68,7 @@ export async function stageLegacyUi({ repositoryRoot, stagePortable, desktopProf
     "utf8",
   );
 
-  // Copy the contents of the current compiled runtime into the existing
-  // runtime directory. Copying entries keeps the runtime tree flat.
-  const compiledRuntime = join(repositoryRoot, "dist", "src");
-  const runtimeDist = join(runtimeRoot, "harness-runtime", "dist", "src");
-  await mkdir(runtimeDist, { recursive: true });
-  for (const entry of await readdir(compiledRuntime, { withFileTypes: true })) {
-    await cp(join(compiledRuntime, entry.name), join(runtimeDist, entry.name), {
-      recursive: entry.isDirectory(),
-      force: true,
-    });
-  }
+  const runtimeDist = await copyCompiledHarness(repositoryRoot, join(runtimeRoot, "harness-runtime"));
 
   // The restored desktop shell resolves its vendor TypeScript from the
   // harness-runtime root, which is intentionally included in the verified
@@ -103,11 +82,4 @@ export async function stageLegacyUi({ repositoryRoot, stagePortable, desktopProf
     harnessDist: runtimeDist,
     vendorTypeScript: join(runtimeRoot, "harness-runtime", "vendor", "typescript.js"),
   };
-}
-
-export async function readLegacyDesktopPackage(repositoryRoot) {
-  return JSON.parse(await readFile(
-    join(repositoryRoot, "resources", "viniper-ui", "desktop", "package.json"),
-    "utf8",
-  ));
 }

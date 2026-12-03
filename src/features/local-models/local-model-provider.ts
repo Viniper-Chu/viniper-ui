@@ -1,8 +1,9 @@
+import type { LocalDeploymentContext } from "./local-request-budget";
 import { LocalModelRecord } from "../../core/local-model-contracts";
 import { ProviderProfile, ProviderProfileConfiguration } from "../../core/provider-contracts";
 import { OpenAIChatProvider } from "../providers/protocols/openai-chat/openai-chat-provider";
 
-export function createLocalModelProvider(record: LocalModelRecord, fetchImpl?: typeof fetch): OpenAIChatProvider | undefined {
+export function createLocalModelProvider(record: LocalModelRecord, fetchImpl?: typeof fetch, localDeployment?: LocalDeploymentContext): OpenAIChatProvider | undefined {
   if (!record.endpoint || !record.activeVersionId) return undefined;
   const profile: ProviderProfile = {
     id: `local-model:${record.id}`,
@@ -49,7 +50,7 @@ export function createLocalModelProvider(record: LocalModelRecord, fetchImpl?: t
     profile,
     configuration,
     allowExternalNetwork: false,
-    fetchImpl,
+    fetchImpl, localDeployment,
     resolveSecret: async () => null,
   });
 }

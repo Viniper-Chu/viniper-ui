@@ -1,3 +1,13 @@
+import { sameProjectRoot } from "../../core/project-root";
+import type { PreparedProviderRoute } from "../providers/model-provider";
+import { planRunRecovery } from "./run-recovery";
+import { RunTasks } from "./run-tasks";
+import { SerialOperations } from "../../core/serial-operations";
+import { REASONING_LEVELS } from "../../core/reasoning-levels";
+import { buildReviewExecutionPlan } from "../review/execution-plan";
+import { EventCommitError, RunEventJournal, type PendingRunEnd } from "./run-event-journal";
+import { DEFAULT_PRODUCT_SETTINGS, isRunConcurrency, MAX_RUN_CONCURRENCY } from "../../core/cp7-contracts";
+import { cloneOptionalJson } from "../../core/json-snapshot";
 import {
   AgentIntent,
   AgentIterationLimit,
@@ -16,7 +26,6 @@ import {
   SessionSnapshot,
   RunSnapshot,
   RunStatus,
-  RuntimeTurnDiffSnapshot,
 } from "../../core/contracts";
 import { FrozenProviderSnapshot, ReviewPolicy, WorkspaceMode } from "../../core/programming-contracts";
 import { CoordinationWait } from "../../core/coordination-contracts";
@@ -28,7 +37,7 @@ import {
   ToolApprovalRequest,
 } from "../../core/permission-contracts";
 import { newId } from "../../core/ids";
-import { RuntimePersistence } from "../../core/ports";
+import type { RuntimeCommitReceipt, RuntimePersistence } from "../../core/ports";
 import { ProviderHistoryEntry, ProviderRequest, ProviderToolCallItem, ProviderToolResultItem } from "../../core/provider-contracts";
 import { AgentEngineId, DEFAULT_AGENT_ENGINE, sessionAgentEngine } from "../../core/agent-engine-contracts";
 import { TokenUsage } from "../../core/telemetry-contracts";
@@ -41,14 +50,13 @@ import {
 import { ProviderRegistry } from "../providers/provider-registry";
 import { enqueueIntent, takeNextIntent } from "../queue/intent-queue";
 import { SessionCatalog } from "../sessions/session-catalog";
-import { applyRuntimeEvent } from "../sessions/session-reducer";
+import { applyRuntimeReceipt, restoreSessionJournal } from "../sessions/session-reducer";
 import { TokenLedger } from "../telemetry/token-ledger";
 import { ProjectInstructionLoader } from "../instructions/project-instruction-service";
 import { PermissionPolicy } from "../permissions/permission-policy";
 import { DemoReadOnlyTool } from "../tools/demo-tool";
 import { ToolRegistry } from "../tools/tool-registry";
 import { ProjectChangeResult, ProjectFilesystem } from "../programming/contracts";
-import { changePresentation } from "../programming/project-tools";
 import { ToolResourceCoordinator } from "../tools/resource-lock";
 import { dispatchToolCall } from "./tool-loop/agent-tool-loop";
 import { ManagedArtifactService } from "../tool-output/managed-artifact-service";
@@ -77,11 +85,20 @@ import { createRunCodeTool } from "../code-mode/run-code-tool";
 import type { ToolExecutionContext } from "../tools/tool-registry";
 import type { FrozenRunContext } from "../../core/composition-contracts";
 import { engineScopedId, engineScopeOf } from "../../core/engine-identity";
-import { runtimeErrorEnvelope } from "../../core/runtime-error-contracts";
+import { errorMessage, runtimeErrorEnvelope, type RuntimeErrorEnvelope } from "../../core/runtime-error-contracts";
 import { ClaudeCodeEngineAdapter, ViniperEngineAdapter } from "../agent-engines/engine-adapters";
 import { documentHints, filterLocalModelTools, isInlineMathExercise, legacyDocumentHints, relevantFileTools, toolsForCurrentTurn } from "./current-turn-tools";
+import {
+  addProviderUsage,
+  finishWorkspaceRun,
+  isProjectScopedTool,
+  loadSessionProjectInstructions,
+  restoreSessionProjectChange,
+  turnDiffFromToolPayload,
+} from "./workspace-run-review";
 
 export interface SendResult {
+  runId?: string;
   accepted: boolean;
   queued: boolean;
   reason?: string;
@@ -91,6 +108,8 @@ export type RuntimeListener = (snapshot: RuntimeSnapshot) => void;
 export type RunCompletionListener = (completion: RunCompletion) => void | Promise<void>;
 
 interface RunControl {
+  queueCommitPending?: boolean;
+  preparedRoute?: PreparedProviderRoute;
   runId: string;
   controller: AbortController;
   origin: IntentOrigin;
@@ -135,7 +154,10 @@ export function resolveProviderRequestLimit(
   return permissionMode === "review" ? 6 : 10;
 }
 
+type ObserverChannel = "event" | "snapshot" | "change";
+
 export interface AgentRuntimeOptions {
+  reportObserverFailure?: (channel: ObserverChannel) => void;
   persistence: RuntimePersistence;
   defaultWorkingDirectory: string;
   defaultProjectAccess?: SessionSnapshot["projectAccess"];
@@ -172,10 +194,12 @@ export interface AgentRuntimeOptions {
 }
 
 export class AgentRuntime {
-  private readonly catalog = new SessionCatalog();
+  private catalog = new SessionCatalog();
   private readonly listeners = new Set<RuntimeListener>();
+  private readonly warnedObservers = new WeakSet<object>();
   private readonly completionListeners = new Set<RunCompletionListener>();
   private readonly runs = new Map<string, RunControl>();
+  private readonly deletingSessions = new Map<string, string>();
   private readonly sessionRuns = new Map<string, Set<string>>();
   private readonly runSnapshots = new Map<string, RunSnapshot>();
   private readonly pendingRuns: RunControl[] = [];
@@ -183,14 +207,17 @@ export class AgentRuntime {
   private readonly maxPendingRuns: number;
   private readonly maxSessionQueue: number;
   private readonly registry: ProviderRegistry;
+  private readonly routingService: SmartRoutingService;
   private readonly toolRegistry: ToolRegistry;
   private readonly now: () => number;
   private readonly permissionPolicy: PermissionPolicy;
   private readonly resourceCoordinator = new ToolResourceCoordinator();
-  private persistChain: Promise<void> = Promise.resolve();
+  private readonly persistenceWrites = new SerialOperations();
   private readonly eventListeners = new Set<(event: RuntimeEvent) => void>();
   private readonly changeListeners = new Set<() => void>();
-  private readonly runTasks = new Map<string, Promise<void>>();
+  private readonly runTasks = new RunTasks();
+  private readonly pendingEnds = new Map<string, PendingRunEnd>();
+  private readonly journal: RunEventJournal;
   private readonly turnUsageProjection = new Map<string, { signature: string; projectedAt: number }>();
   private readonly composition: CompositionService;
   private readonly lifecycle: LifecycleInterceptorService;
@@ -203,6 +230,8 @@ export class AgentRuntime {
     this.registry = options.registry;
     this.toolRegistry = options.toolRegistry;
     this.now = options.now ?? Date.now;
+    this.journal = new RunEventJournal(options.persistence, () => this.catalog, this.now);
+    this.routingService = options.routingService ?? new SmartRoutingService(this.registry, this.now);
     this.permissionPolicy = options.permissionPolicy ?? new PermissionPolicy("interactive", options.now ?? Date.now);
     this.composition = options.composition ?? new CompositionService();
     this.lifecycle = options.lifecycle ?? new LifecycleInterceptorService();
@@ -212,12 +241,18 @@ export class AgentRuntime {
     this.claudeCodeEngineAdapter = options.claudeCodeEngineAdapter;
     if (!this.toolRegistry.has("demo.read-only-preview")) this.toolRegistry.register(new DemoReadOnlyTool());
     if (!this.toolRegistry.has("run_code")) this.toolRegistry.register(createRunCodeTool(this.codeRuntime));
-    this.maxConcurrentRuns = Math.min(8, Math.max(1, Math.floor(options.maxConcurrentRuns ?? 3)));
+    this.maxConcurrentRuns = Math.min(MAX_RUN_CONCURRENCY, Math.max(1, Math.floor(options.maxConcurrentRuns ?? DEFAULT_PRODUCT_SETTINGS.maxConcurrentRuns)));
     this.maxPendingRuns = Math.min(512, Math.max(1, Math.floor(options.maxPendingRuns ?? 128)));
     this.maxSessionQueue = Math.min(256, Math.max(1, Math.floor(options.maxSessionQueue ?? 64)));
   }
 
   async initialize(): Promise<void> {
+    const resume = await this.restoreSessions();
+    await resume();
+  }
+
+  // The desktop installs its tools and observers against the restored catalog before admitting replays.
+  async restoreSessions(): Promise<() => Promise<void>> {
     await this.permissionPolicy.initialize();
     const saved = await this.options.persistence.load();
     if (saved && saved.application.sessions.length > 0) {
@@ -234,112 +269,45 @@ export class AgentRuntime {
         return recovery.changed ? { ...session, providerHistory: recovery.history } : session;
       });
       const recoveryCandidates: Array<{ sessionId: string; runId: string; text: string; origin: IntentOrigin; createdAt: number }> = [];
-      const interruptedEvents: RuntimeEvent[] = [];
-      const failInterruptedRuns = this.options.interruptedRunPolicy === "fail";
-      const sessions: SessionSnapshot[] = normalizedSessions.map((session) => {
-        const persistedEvents = [...(eventsBySession.get(session.id) ?? [])]
-          .sort((left, right) => (left.sequence ?? 0) - (right.sequence ?? 0));
-        const engineId = sessionAgentEngine(session.engineId);
-        const restored: SessionSnapshot = { ...session, engineId, items: session.items ?? [], events: [] };
-        if (session.replayCursor === undefined) {
-          restored.events = persistedEvents.map((event) => normalizeRuntimeEvent(event, engineId, session.id));
-          restored.replayCursor = Math.max(0, ...restored.events.map((event) => event.sequence ?? 0));
-        } else {
-          for (const raw of persistedEvents) {
-            const event = normalizeRuntimeEvent(raw, engineId, session.id);
-            if ((event.sequence ?? 0) <= session.replayCursor) restored.events.push(event);
-            else applyRuntimeEvent(restored, event);
-          }
-        }
-        const unfinished = unfinishedRunEntries(restored);
-        if (unfinished.length > 0 && failInterruptedRuns) {
-          const interruptedAt = this.now();
-          for (const item of unfinished) {
-            const activityId = engineScopedId(engineId, "item", newId("activity"));
-            const failedEvent: RuntimeEvent = {
-              id: engineScopedId(engineId, "event", newId("event")),
-              engineId,
-              sessionId: restored.id,
-              threadId: restored.id,
-              turnId: item.runId,
-              itemId: activityId,
-              type: "run.failed",
-              timestamp: interruptedAt,
-              payload: {
-                runId: item.runId,
-                reason: "interrupted_by_restart",
-                activity: {
-                  id: activityId,
-                  itemId: activityId,
-                  engineId,
-                  sessionId: restored.id,
-                  runId: item.runId,
-                  kind: "error" as const,
-                  title: "任务因重启中断",
-                  detail: "应用在任务完成前重新启动；本轮已中断，可重新发送。",
-                  status: "failed" as const,
-                  createdAt: interruptedAt,
-                },
-              },
-            };
-            applyRuntimeEvent(restored, failedEvent);
-            interruptedEvents.push(failedEvent);
-            this.runSnapshots.set(item.runId, {
-              runId: item.runId,
-              turnId: item.runId,
-              engineId,
-              sessionId: restored.id,
-              origin: { ...item.origin },
-              text: item.text,
-              status: "failed",
-              createdAt: item.createdAt,
-              updatedAt: interruptedAt,
-            });
-          }
-          delete restored.activeRunId;
-          delete restored.activeRunIds;
-        } else if (unfinished.length > 0) {
-          restored.activeRunIds = unfinished.map((item) => item.runId);
-          restored.activeRunId = unfinished[0].runId;
+      const interrupted: Array<{event: RuntimeEvent; run: RunSnapshot}> = [];
+      const sessions: SessionSnapshot[] = normalizedSessions.map(session => {
+        const restored = restoreSessionJournal(session, eventsBySession.get(session.id) ?? []);
+        const recovery = planRunRecovery(restored, this.options.interruptedRunPolicy, this.now);
+        for (const end of recovery.interrupted) interrupted.push(end);
+        if (recovery.replay.length) {
+          restored.activeRunIds = recovery.replay.map(item => item.runId);
+          restored.activeRunId = restored.activeRunIds[0];
           restored.status = "running";
-          recoveryCandidates.push(...unfinished.map((item) => ({ sessionId: restored.id, ...item })));
-        } else if (restored.status === "running") {
+          recoveryCandidates.push(...recovery.replay.map(item => ({...item, sessionId:session.id})));
+        } else if (!recovery.interrupted.length && restored.status === "running") {
           delete restored.activeRunId;
           delete restored.activeRunIds;
           restored.status = restored.queue.length ? "queued" : restored.waitingFor ? "waiting" : "idle";
         }
         return restored;
       });
-      if (interruptedEvents.length > 0) {
-        for (const event of interruptedEvents) {
-          await this.options.persistence.appendEvent(event);
-        }
-        await this.options.persistence.saveSnapshot({
-          ...saved.application,
-          sessions: sessions.map(({ events: _journal, ...persisted }) => persisted),
-        });
-      } else if (recoveredHistory) {
-        await this.options.persistence.saveSnapshot({
-          ...saved.application,
-          sessions: normalizedSessions,
-        });
+      const candidate = new SessionCatalog();
+      candidate.restore(sessions, saved.application.activeSessionId);
+      for (const {event} of interrupted) {
+        const session = candidate.get(event.sessionId)!;
+        const receipt = await this.journal.commit(session, event, candidate);
+        applyRuntimeReceipt(session, receipt);
       }
-      this.catalog.restore(sessions, saved.application.activeSessionId);
+      if (recoveredHistory) await this.options.persistence.saveSnapshot(candidate.persisted());
+      this.catalog = candidate;
+      for (const {run} of interrupted) this.runSnapshots.set(run.runId, run);
       this.publish();
-      if (recoveryCandidates.length > 0) {
-        setTimeout(() => { void this.recoverRuns(recoveryCandidates); }, 0);
-      }
-      return;
+      recoveryCandidates.sort((left, right) => left.createdAt - right.createdAt);
+      return () => this.recoverRuns(recoveryCandidates);
     }
 
-    this.catalog.create(this.options.defaultWorkingDirectory, this.now(), this.options.defaultProjectAccess);
-    await this.persistSnapshot();
-    this.publish();
+    await this.createSession(this.options.defaultWorkingDirectory, this.options.defaultProjectAccess);
+    return async () => {};
   }
 
   subscribe(listener: RuntimeListener): () => void {
     this.listeners.add(listener);
-    listener(this.snapshot());
+    this.notifyObserver("snapshot", listener, this.snapshot());
     return () => this.listeners.delete(listener);
   }
 
@@ -371,21 +339,21 @@ export class AgentRuntime {
     await this.recordSteeringReceipt(receipt);
     if (receipt.status === "queued") this.steering.interrupt(runId);
     this.publish();
-    return clone(receipt);
+    return cloneOptionalJson(receipt);
   }
 
   async inject(runId: string, context: Record<string, unknown>): Promise<SteeringReceipt> {
     const receipt = this.steering.inject(runId, context);
     await this.recordSteeringReceipt(receipt);
     this.publish();
-    return clone(receipt);
+    return cloneOptionalJson(receipt);
   }
 
   async clearSteering(runId: string): Promise<SteeringReceipt[]> {
     const receipts = this.steering.clear(runId);
     for (const receipt of receipts) await this.recordSteeringReceipt(receipt);
     if (receipts.length) this.publish();
-    return clone(receipts);
+    return cloneOptionalJson(receipts);
   }
 
   listSteering(runId?: string): SteeringReceipt[] {
@@ -393,12 +361,13 @@ export class AgentRuntime {
   }
 
   snapshot(): RuntimeSnapshot {
-    return clone({
+    return cloneOptionalJson({
       productVersion: PRODUCT_VERSION,
       releaseStage: RELEASE_STAGE,
       productBadge: PRODUCT_BADGE,
       activeSessionId: this.catalog.getActiveSessionId(),
-      sessions: this.catalog.sorted().map((session) => {
+      sessions: this.catalog.sorted().map((stored) => {
+        const session = this.sessionView(stored);
         const sessionRuns = this.activeRunIdsForSession(session.id);
         const hasRunning = sessionRuns.some((runId) => {
           const status = this.runs.get(runId)?.status;
@@ -429,23 +398,53 @@ export class AgentRuntime {
     });
   }
 
+  private sessionView(session: SessionSnapshot): SessionSnapshot {
+    if (!this.pendingEnds.size) return session;
+    const ends = [...this.pendingEnds.values()].filter(end => end.terminal.sessionId === session.id);
+    if (!ends.length) return session;
+    const active = this.activeRunIdsForSession(session.id);
+    const stopped = ends.every(end => end.terminal.type === "run.cancelled") ? "cancelled" : "failed";
+    const status = this.isRunning(session.id) ? "running" : active.length ? "queued" : stopped;
+    return { ...session, historyPending: true, status,
+      activeRunIds: active.length ? active : undefined, activeRunId: active[0] };
+  }
+
   getSession(sessionId: string): SessionSnapshot | undefined {
-    return clone(this.catalog.get(sessionId));
+    const session = this.catalog.get(sessionId);
+    return session && cloneOptionalJson(this.sessionView(session));
+  }
+
+  confirmSessionDirectory(): Promise<void> | undefined {
+    if (this.catalog.confirmationPending) return this.persistenceWrites.run(() => this.confirmCatalog());
   }
 
   getSessionRoute(sessionId: string) {
     const session = this.catalog.get(sessionId);
-    if (!session) return undefined;
-    const { id, selectedModel, permissionMode, projectAccess, events } = session;
-    return { id, selectedModel, permissionMode, projectAccess: projectAccess && { ...projectAccess }, eventCount: events.length };
+    return session && this.sessionRoute(session);
+  }
+
+  listSessionRoutes() {
+    return this.catalog.values().map(session => this.sessionRoute(session));
+  }
+
+  getSessionMessages(sessionId: string) {
+    const session = this.catalog.get(sessionId);
+    return session && cloneOptionalJson(session.messages);
+  }
+
+  private sessionRoute(stored: SessionSnapshot) {
+    const { id, title, workingDirectory, engineId, selectedModel, selectedProviderId, permissionMode, projectAccess,
+      status, pinned, unread, createdAt, updatedAt, events } = this.sessionView(stored);
+    return { id, title, workingDirectory, engineId, selectedModel, selectedProviderId, permissionMode, status,
+      pinned, unread, createdAt, updatedAt, projectAccess:projectAccess && { ...projectAccess }, eventCount:events.length };
   }
 
   listSessions(): SessionSnapshot[] {
-    return clone(this.catalog.values());
+    return cloneOptionalJson(this.catalog.values().map(session => this.sessionView(session)));
   }
 
   querySessions(query: SessionQuery = {}): SessionQueryResult {
-    return querySessions(this.catalog.values(), query);
+    return querySessions(this.catalog.values().map(session => this.sessionView(session)), query);
   }
 
   isRunning(sessionId: string): boolean {
@@ -453,13 +452,13 @@ export class AgentRuntime {
   }
 
   listRuns(sessionId?: string): RunSnapshot[] {
-    return clone([...this.runSnapshots.values()]
+    return cloneOptionalJson([...this.runSnapshots.values()]
       .filter((run) => !sessionId || run.sessionId === sessionId)
       .sort((left, right) => left.createdAt - right.createdAt));
   }
 
   async setMaxConcurrentRuns(value: number): Promise<boolean> {
-    if (!Number.isInteger(value) || value < 1 || value > 8) return false;
+    if (!isRunConcurrency(value)) return false;
     this.maxConcurrentRuns = value;
     await this.drainRunQueue();
     this.publish();
@@ -488,19 +487,28 @@ export class AgentRuntime {
     const index = this.pendingRuns.findIndex((run) => run.runId === runId);
     if (index < 0) return false;
     const [queued] = this.pendingRuns.splice(index, 1);
-    queued.status = "cancelled";
-    this.updateRunSnapshot(queued, "cancelled");
-    this.runs.delete(runId);
-    const sessionId = this.runSnapshots.get(runId)?.sessionId;
-    const actualSession = sessionId ? this.catalog.get(sessionId) : undefined;
-    if (actualSession) {
-      await this.recordRun(actualSession, "interrupt.requested", { runId, requestedAt: this.now() }, runId);
-      await this.recordRun(actualSession, "run.cancelled", { runId }, runId);
-      await this.recordRun(actualSession, "interrupt.acknowledged", { runId, acknowledgedAt: this.now() }, runId);
-    }
-    if (sessionId) this.removeSessionRun(sessionId, runId);
-    await this.drainRunQueue();
+    const work = this.finishQueuedCancellation(queued);
+    this.runTasks.follow(runId, work);
+    await work;
     return true;
+  }
+
+  private async finishQueuedCancellation(queued: RunControl): Promise<void> {
+    const runId = queued.runId;
+    const session = this.catalog.get(this.runSnapshots.get(runId)!.sessionId)!;
+    try {
+      await this.recordRun(session, "interrupt.requested", { runId, requestedAt: this.now() }, runId);
+      await this.recordRun(session, "run.cancelled", { runId }, runId);
+      await this.recordRun(session, "interrupt.acknowledged", { runId, acknowledgedAt: this.now() }, runId);
+    } catch (error) {
+      this.rememberUnconfirmedEnd(session, queued, error, true);
+      throw error;
+    } finally {
+      this.releaseRun(session, queued, "cancelled");
+      await this.drainRunQueue();
+    }
+    await this.notifyCompletion(session, {engineId:sessionAgentEngine(session.engineId), sessionId:session.id,
+      runId, origin:queued.origin, status:"cancelled", assistantText:""});
   }
 
   async selectRun(runId: string): Promise<boolean> {
@@ -512,7 +520,7 @@ export class AgentRuntime {
   }
 
   pendingToolApprovals(): ToolApprovalRequest[] {
-    return clone(this.permissionPolicy.snapshot().pending);
+    return cloneOptionalJson(this.permissionPolicy.snapshot().pending);
   }
 
   async resolveToolApproval(
@@ -532,20 +540,20 @@ export class AgentRuntime {
     workingDirectory = this.options.defaultWorkingDirectory,
     projectAccess?: SessionSnapshot["projectAccess"],
     engineId: AgentEngineId = DEFAULT_AGENT_ENGINE,
+    reservedId?: string,
   ): Promise<SessionSnapshot> {
-    const session = this.catalog.create(workingDirectory, this.now(), projectAccess, engineId);
-    await this.persistSnapshot();
-    this.publish();
-    return clone(session);
+    const session = await this.editCatalog(draft => draft.create(workingDirectory, this.now(), projectAccess, engineId, reservedId));
+    return cloneOptionalJson(session);
   }
 
   async createProjectSession(
     path: string,
     selectedBy: "desktop-picker" | "cli-explicit" = "desktop-picker",
     engineId: AgentEngineId = DEFAULT_AGENT_ENGINE,
+    reservedId?: string,
   ): Promise<SessionSnapshot> {
     const projectRoot = await this.canonicalizeProjectRoot(path);
-    return this.createSession(projectRoot, { enabled: true, selectedBy }, engineId);
+    return this.createSession(projectRoot, { enabled: true, selectedBy }, engineId, reservedId);
   }
 
   async enableProjectAccess(
@@ -557,14 +565,14 @@ export class AgentRuntime {
     if (!session) throw new Error("会话不存在；未改变项目工作目录。");
     if (this.hasSessionRuns(sessionId)) throw new Error("会话正在运行；未改变项目工作目录。");
     const projectRoot = await this.canonicalizeProjectRoot(path);
-    if (session.projectAccess?.enabled === true && samePath(session.workingDirectory, projectRoot)) {
-      return clone(session);
+    if (session.projectAccess?.enabled === true && sameProjectRoot(session.workingDirectory, projectRoot)) {
+      return cloneOptionalJson(session);
     }
     await this.advanceContextProfile(session, {
       workingDirectory: projectRoot,
       projectAccess: { enabled: true, selectedBy },
     });
-    return clone(session);
+    return cloneOptionalJson(session);
   }
 
   /**
@@ -574,47 +582,25 @@ export class AgentRuntime {
    * unfinished runs.
    */
   async importSessions(incoming: SessionSnapshot[]): Promise<number> {
-    const existing = new Map(this.catalog.values().map((session) => [session.id, session]));
-    let added = 0;
-    for (const source of incoming) {
-      if (!source?.id || existing.has(source.id)) continue;
-      const session = clone(source);
-      delete session.activeRunId;
-      delete session.activeRunIds;
-      session.status = session.queue.length ? "queued" : session.waitingFor ? "waiting" : "idle";
-      existing.set(session.id, session);
-      added += 1;
-    }
-    if (added === 0) return 0;
-    this.catalog.restore([...existing.values()], this.catalog.getActiveSessionId());
-    await this.persistSnapshot();
-    this.publish();
-    return added;
+    return this.editCatalog(draft => draft.import(incoming));
   }
 
   async ensureProjectSession(path: string, engineId: AgentEngineId = DEFAULT_AGENT_ENGINE): Promise<SessionSnapshot> {
     const projectRoot = await this.canonicalizeProjectRoot(path);
-    const existing = this.catalog.values().find((session) =>
-      session.projectAccess?.enabled === true
-      && sessionAgentEngine(session.engineId) === engineId
-      && samePath(session.workingDirectory, projectRoot));
-    if (existing) {
-      await this.setActiveSession(existing.id);
-      return clone(existing);
-    }
-    return this.createSession(projectRoot, { enabled: true, selectedBy: "cli-explicit" }, engineId);
+    const session = await this.editCatalog(draft => {
+      const existing = draft.values().find(row => row.projectAccess?.enabled === true
+        && sessionAgentEngine(row.engineId) === engineId && sameProjectRoot(row.workingDirectory, projectRoot));
+      if (existing) {
+        draft.setActive(existing.id);
+        return existing;
+      }
+      return draft.create(projectRoot, this.now(), { enabled: true, selectedBy: "cli-explicit" }, engineId);
+    }, true);
+    return cloneOptionalJson(session);
   }
 
   async setActiveSession(sessionId: string): Promise<boolean> {
-    if (this.catalog.getActiveSessionId() === sessionId && this.catalog.get(sessionId)?.unread === false) return true;
-    if (!this.catalog.setActive(sessionId)) return false;
-    const session = this.catalog.get(sessionId)!;
-    if (session.unread) await this.record(session, "session.updated", { unread: false });
-    else {
-      await this.persistSnapshot();
-      this.publish();
-    }
-    return true;
+    return this.editCatalog(draft => draft.setActive(sessionId), true);
   }
 
   async renameSession(sessionId: string, title: string): Promise<boolean> {
@@ -632,15 +618,30 @@ export class AgentRuntime {
     return true;
   }
 
-  async deleteSession(sessionId: string): Promise<boolean> {
-    if (!this.catalog.has(sessionId) || this.hasSessionRuns(sessionId)) return false;
-    this.catalog.remove(sessionId);
-    if (this.catalog.size === 0) {
-      this.catalog.create(this.options.defaultWorkingDirectory, this.now(), this.options.defaultProjectAccess);
-    }
-    await this.persistSnapshot();
-    this.publish();
+  reserveSessionDeletion(sessionId: string, ticket: string): boolean {
+    const existing = this.deletingSessions.get(sessionId);
+    if (existing) return existing === ticket;
+    if (!ticket || !this.catalog.has(sessionId) || this.hasSessionRuns(sessionId)) return false;
+    this.deletingSessions.set(sessionId, ticket);
     return true;
+  }
+
+  releaseSessionDeletion(sessionId: string, ticket: string): void {
+    if (this.deletingSessions.get(sessionId) === ticket) this.deletingSessions.delete(sessionId);
+  }
+
+  async deleteSession(sessionId: string, ticket = newId("delete")): Promise<boolean> {
+    const confirmation = this.confirmSessionDirectory();
+    if (confirmation) await confirmation;
+    const held = this.deletingSessions.has(sessionId);
+    if (!this.reserveSessionDeletion(sessionId, ticket)) return false;
+    try {
+      return await this.editCatalog(draft => {
+        if (!draft.remove(sessionId)) return false;
+        if (!draft.size) draft.create(this.options.defaultWorkingDirectory, this.now(), this.options.defaultProjectAccess);
+        return true;
+      });
+    } finally { if (!held) this.releaseSessionDeletion(sessionId, ticket); }
   }
 
   async setModel(sessionId: string, selectedModel: string): Promise<boolean> {
@@ -655,16 +656,17 @@ export class AgentRuntime {
   async setReasoning(sessionId: string, reasoning = "medium"): Promise<boolean> {
     const session = this.catalog.get(sessionId);
     if (!session || this.hasSessionRuns(sessionId) || sessionAgentEngine(session.engineId) !== "viniper") return false;
-    if (reasoning !== undefined && !["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(reasoning)) return false;
+    if (reasoning !== undefined && reasoning !== "off" && !REASONING_LEVELS.includes(reasoning)) return false;
     if (session.reasoning === reasoning) return true;
     await this.record(session, "session.updated", { reasoning });
     return true;
   }
 
-  async setProviderModel(sessionId: string, providerId: string, selectedModel: string): Promise<boolean> {
+  async setProviderModel(sessionId: string, providerId: string, selectedModel: string, route?: PreparedProviderRoute): Promise<boolean> {
     const session = this.catalog.get(sessionId);
     if (!session || this.hasSessionRuns(sessionId)) return false;
-    const provider = this.registry.list().find((item) => item.id === providerId);
+    if (route && (route.modelId !== selectedModel || route.provider.descriptor.id !== providerId)) return false;
+    const provider = route?.provider.descriptor ?? this.registry.list().find(item => item.id === providerId);
     if (!provider?.available || !provider.models.some((model) => model.id === selectedModel)) return false;
     if (session.selectedProviderId === providerId && session.selectedModel === selectedModel) return true;
     await this.advanceContextProfile(session, { selectedProviderId: providerId, selectedModel });
@@ -689,64 +691,16 @@ export class AgentRuntime {
   }
 
   async restoreProjectChange(sessionId: string, receiptId: string): Promise<ProjectChangeResult> {
-    const session = this.catalog.get(sessionId);
-    if (!session?.projectAccess?.enabled || this.hasSessionRuns(sessionId) || !this.options.projectFilesystem) {
-      return {
-        ok: false,
-        action: "restore",
-        paths: [],
-        beforeBytes: 0,
-        afterBytes: 0,
-        source: "live",
-        error: {
-          code: "RECOVERY_NOT_FOUND",
-          message: "当前会话未打开项目、正在运行，或恢复服务不可用。",
-          sentToModel: false,
-        },
-      };
-    }
-    const activityId = newId("restore-activity");
-    const callId = newId("restore-call");
-    const requested: ActivityRecord = {
-      id: activityId,
-      kind: "tool",
-      title: "恢复项目删除",
-      detail: `恢复回执 ${receiptId}`,
-      status: "running",
-      readOnly: false,
-      callId,
-      toolName: "project.restore-user-action",
-      createdAt: this.now(),
-    };
-    await this.record(session, "tool.requested", requested);
-    const controller = new AbortController();
-    const lease = await this.resourceCoordinator.acquire(
-      [{ key: session.workingDirectory, access: "write" }],
-      controller.signal,
-    );
-    try {
-      const result = await this.options.projectFilesystem.restore(
-        session.workingDirectory,
-        { receiptId },
-        { sessionId, runId: newId("restore-run") },
-        controller.signal,
-      );
-      const display = result.ok
-        ? `已从回执 ${receiptId} 恢复 ${result.paths[0]}。`
-        : result.error?.message ?? "恢复未完成。";
-      if (result.ok) {
-        await this.record(session, "tool.completed", {
-          activityId,
-          result: display,
-          presentation: changePresentation(result, display),
-        });
-      } else {
-        await this.record(session, "tool.failed", { activityId, result: display });
-      }
-      return clone(result);
-    } finally {
-      lease.release();
-    }
+    return restoreSessionProjectChange({
+      session: this.catalog.get(sessionId),
+      sessionId,
+      receiptId,
+      hasSessionRuns: this.hasSessionRuns(sessionId),
+      projectFilesystem: this.options.projectFilesystem,
+      resourceCoordinator: this.resourceCoordinator,
+      now: this.now,
+      record: (session, type, payload) => this.record(session, type, payload),
+    });
   }
 
   async bumpContextProfile(sessionId: string): Promise<boolean> {
@@ -767,10 +721,17 @@ export class AgentRuntime {
     return true;
   }
 
-  async send(intent: AgentIntent): Promise<SendResult> {
+  send(intent: AgentIntent): Promise<SendResult>;
+  send(intent: AgentIntent & { origin: IntentOrigin }, route: PreparedProviderRoute | undefined): Promise<SendResult>;
+  async send(intent: AgentIntent, route?: PreparedProviderRoute): Promise<SendResult> {
+    const confirmation = this.confirmSessionDirectory();
+    if (confirmation) await confirmation;
+    if (this.pendingEnds.size) await this.repairSessionEnds(intent.sessionId);
     const session = this.catalog.get(intent.sessionId);
     const text = intent.text.trim();
-    if (!session || !text) return { accepted: false, queued: false, reason: "empty-or-missing-session" };
+    if (!session || !text || this.deletingSessions.has(intent.sessionId)) {
+      return { accepted: false, queued: false, reason: "empty-or-missing-session" };
+    }
     const engineId = sessionAgentEngine(session.engineId);
     if (intent.engineId && intent.engineId !== engineId) {
       return { accepted: false, queued: false, reason: "engine-owner-mismatch" };
@@ -778,7 +739,10 @@ export class AgentRuntime {
     if (intent.selectedModel !== session.selectedModel || intent.permissionMode !== session.permissionMode) {
       return { accepted: false, queued: false, reason: "stale-session-controls" };
     }
-    if (this.options.modelAvailability && !this.options.modelAvailability(session.selectedProviderId, session.selectedModel)) {
+    if (route && (!intent.origin || engineId !== "viniper" || session.selectedProviderId !== route.provider.descriptor.id || session.selectedModel !== route.modelId)) {
+      return { accepted: false, queued: false, reason: "stale-session-controls" };
+    }
+    if (!route && this.options.modelAvailability && !this.options.modelAvailability(session.selectedProviderId, session.selectedModel)) {
       return { accepted: false, queued: false, reason: "model-unavailable-reselect-required" };
     }
 
@@ -821,6 +785,8 @@ export class AgentRuntime {
       workspaceMode: intent.workspaceMode,
       reviewPolicy: intent.reviewPolicy,
       commitRequested: intent.commitRequested,
+      preparedRoute: route,
+      routing: route && this.routingService.submittedRoute(route),
       routingRequest: intent.routing,
       memoryEnabled: intent.memoryEnabled,
       planning: intent.planning,
@@ -832,7 +798,7 @@ export class AgentRuntime {
     };
     this.registerRun(session, control);
     const queued = await this.startOrQueueRun(session, control);
-    return { accepted: true, queued };
+    return { accepted: true, queued, ...(intent.origin ? { runId } : {}) };
   }
 
   async cancel(sessionId: string): Promise<boolean> {
@@ -844,68 +810,45 @@ export class AgentRuntime {
   }
 
   async flushPersistence(): Promise<void> {
-    let firstFailure: unknown;
-    while (this.runTasks.size > 0) {
-      const tasks = [...this.runTasks.entries()];
-      const results = await Promise.allSettled(tasks.map(([, task]) => task));
-      await this.persistChain;
-      for (const [index, [runId, task]] of tasks.entries()) {
-        if (this.runTasks.get(runId) === task) this.runTasks.delete(runId);
-        const result = results[index];
-        if (result.status === "rejected" && firstFailure === undefined) firstFailure = result.reason;
-      }
+    try {
+      await this.runTasks.drain(id => this.settleRunPersistence(id), this.pendingEnds.keys());
+      await this.confirmSessionDirectory();
     }
-    await this.persistChain;
-    if (firstFailure !== undefined) throw firstFailure;
+    finally { await this.persistenceWrites.settled(); }
   }
 
   async flushRunPersistence(runId: string): Promise<void> {
-    // A completed native conversation must not wait for another session's
-    // permission card or provider. Global flush remains the shutdown barrier.
-    const task = this.runTasks.get(runId);
-    if (!task && !this.runSnapshots.has(runId)) throw new Error("Unknown Harness run persistence barrier");
-    try {
-      if (task) await task;
-      await this.persistChain;
-    } finally {
-      if (task && this.runTasks.get(runId) === task) this.runTasks.delete(runId);
+    if (!this.runSnapshots.has(runId)) throw new Error("Unknown Harness run persistence barrier");
+    try { await this.settleRunPersistence(runId); }
+    finally { await this.persistenceWrites.settled(); }
+  }
+
+  private async settleRunPersistence(runId: string): Promise<void> {
+    try { await this.runTasks.wait(runId); }
+    catch (error) {
+      if (!this.pendingEnds.has(runId)) throw error;
+      try { await this.repairRunEnd(runId); }
+      catch { throw error; }
+      return;
     }
+    if (this.pendingEnds.has(runId)) await this.repairRunEnd(runId);
   }
 
-  private launchRun(
-    session: SessionSnapshot,
-    text: string,
-    origin: IntentOrigin,
-    controls: { workspaceMode?: WorkspaceMode; reviewPolicy?: ReviewPolicy; commitRequested?: boolean },
-    runId: string,
-  ): void {
-    const task = this.runInput(session, text, origin, controls, runId);
-    this.runTasks.set(runId, task);
-    // Keep background failures observable through flushPersistence without
-    // leaving an unhandled rejection in a host that is still running.
-    void task.catch(() => undefined);
+  private launchRun(session: SessionSnapshot, control: RunControl): void {
+    const work = this.runInput(session, control).catch(async error => {
+      if (this.runs.get(control.runId) !== control) throw error;
+      this.rememberUnconfirmedEnd(session, control, error);
+      this.releaseRun(session, control, "failed");
+      await this.drainRunQueue();
+      throw new Error("本轮执行已停止，历史结束状态尚未确认。请核对已有正文和工具结果。", {cause: error});
+    });
+    this.runTasks.follow(control.runId, work);
   }
 
-  private async runInput(
-    session: SessionSnapshot,
-    text: string,
-    origin: IntentOrigin,
-    controls: { workspaceMode?: WorkspaceMode; reviewPolicy?: ReviewPolicy; commitRequested?: boolean } = {},
-    runId?: string,
-  ): Promise<void> {
+  private async runInput(session: SessionSnapshot, control: RunControl): Promise<void> {
     const engineId = sessionAgentEngine(session.engineId);
-    const effectiveRunId = runId ?? engineScopedId(engineId, "run", newId("run"));
+    const { runId: effectiveRunId, text, origin } = control;
     const assistantMessageId = engineScopedId(engineId, "item", newId("message"));
-    const control = this.runs.get(effectiveRunId) ?? {
-      runId: effectiveRunId,
-      controller: new AbortController(),
-      origin,
-      text,
-      status: "running" as const,
-      createdAt: this.now(),
-      ...controls,
-    };
-    this.runs.set(effectiveRunId, control);
     control.status = "running";
     this.updateRunSnapshot(control, "running");
     if (engineId === "viniper") {
@@ -945,13 +888,15 @@ export class AgentRuntime {
 
     let assistantText = "";
     let cancelled = false;
-    let failed = false;
+    let failure: RuntimeErrorEnvelope | undefined;
     let providerUsage: TokenUsage | undefined;
     let workspaceId: string | undefined;
     let workspaceRoot: string | undefined = session.projectAccess?.enabled ? session.workingDirectory : undefined;
     let providerRequest: ProviderRequest | undefined;
-    let providerForReview: ReturnType<ProviderRegistry["get"]> | undefined;
     try {
+      // A setting change while preparing the workspace applies to subsequent runs.
+      const viniperProvider = engineId === "viniper" ? control.preparedRoute?.provider ?? this.registry.find(routing.providerId, routing.modelId) : undefined;
+      const provider = engineId === "viniper" ? viniperProvider : this.claudeCodeEngineAdapter;
       if (control.recovery) {
         await this.recordRun(session, "run.recovering", { runId: effectiveRunId, recovery: "crash-replay" }, effectiveRunId);
         await this.recordRun(session, "run.replaying", { runId: effectiveRunId, policy: "unknown-may-repeat" }, effectiveRunId);
@@ -963,15 +908,30 @@ export class AgentRuntime {
           permissionMode: session.permissionMode,
           projectAccess: session.projectAccess?.enabled === true,
         }, effectiveRunId);
+        const userMessage: AgentMessage = {
+          id: engineScopedId(engineId, "item", newId("message")),
+          engineId,
+          sessionId: session.id,
+          role: "user",
+          text,
+          createdAt: this.now(),
+          status: "completed",
+        };
+        await this.record(session, "message.user", { message: userMessage, origin, runId: effectiveRunId });
         await this.recordRun(session, "run.checkpoint", { runId: effectiveRunId, phase: "run", status: "started" }, effectiveRunId);
+      }
+      if (!provider) {
+        throw new Error(engineId === "viniper"
+          ? `本次运行选定的模型服务 '${routing.providerId}' 已不可用，请重新选择。`
+          : "CLAUDE_CODE_ENGINE_ADAPTER_UNAVAILABLE");
       }
       if (session.projectAccess?.enabled && this.options.workspaceService) {
         const preparation = await this.options.workspaceService.prepare({
-          mode: controls.workspaceMode ?? "auto",
+          mode: control.workspaceMode ?? "auto",
           projectRoot: session.workingDirectory,
           runId: effectiveRunId,
-          requiresIsolation: controls.workspaceMode === "isolated",
-          sharedCommitRequested: controls.commitRequested,
+          requiresIsolation: control.workspaceMode === "isolated",
+          sharedCommitRequested: control.commitRequested,
         });
         workspaceId = preparation.workspaceId;
         control.workspaceId = workspaceId;
@@ -991,9 +951,7 @@ export class AgentRuntime {
         if (preparation.status === "blocked") throw new Error(preparation.reason ?? "工作区准备失败。");
       }
       const projectInstructions = await this.loadProjectInstructions(session, workspaceRoot);
-      const localPolicy = engineId === "viniper"
-        ? this.registry.get(control.providerSnapshot!.providerId).runtimePolicyFor?.(control.providerSnapshot!.modelId)
-        : undefined;
+      const localPolicy = viniperProvider?.runtimePolicyFor?.(control.providerSnapshot!.modelId);
       if (projectInstructions.status.status === "error") {
         throw new Error(projectInstructions.status.message);
       }
@@ -1048,8 +1006,11 @@ export class AgentRuntime {
       const candidates = inlineExercise
         ? baseTurnTools.filter(tool => tool.name.startsWith("math."))
         : baseTurnTools;
+      const retainedRelevantTools = localPolicy && !control.roomTranscript && session.providerHistory.length > 0
+        ? previousSessionTools
+        : [];
       const toolDefinitions = engineId === "viniper" ? toolsForCurrentTurn(userRequest,
-        relevantFileTools(documentContext, candidates, localPolicy?.visionEnabled, [...previousHints])) : [];
+        relevantFileTools(documentContext, candidates, localPolicy?.visionEnabled, [...previousHints], retainedRelevantTools)) : [];
       const enabledSkills = engineId === "viniper"
         ? stableContextSkills(await (this.options.skillLoader?.loadForRun(session.id) ?? Promise.resolve([])))
         : [];
@@ -1100,16 +1061,16 @@ export class AgentRuntime {
       const cachePlan = buildCachePlan(text, contextProfile);
       control.providerSnapshot = {
         ...control.providerSnapshot!,
-        tools: clone(toolDefinitions),
-        cachePlan: clone(cachePlan),
-        contextProfile: clone(contextProfile),
+        tools: cloneOptionalJson(toolDefinitions),
+        cachePlan: cloneOptionalJson(cachePlan),
+        contextProfile: cloneOptionalJson(contextProfile),
       };
       const frozenContext = freezeRunContext({
         runId: effectiveRunId,
         sessionId: session.id,
-        provider: clone(control.providerSnapshot),
+        provider: cloneOptionalJson(control.providerSnapshot),
         composition: compositionPlan,
-        toolDescriptors: clone(toolDefinitions),
+        toolDescriptors: cloneOptionalJson(toolDefinitions),
         skills: enabledSkills.map((skill) => ({
           id: skill.id,
           version: (skill as LoadedSkill & { version?: string }).version ?? "unversioned",
@@ -1135,7 +1096,7 @@ export class AgentRuntime {
           source: projectInstructions.status.canonicalPath ? "AGENTS.md" : undefined,
         },
         permission: { mode: session.permissionMode },
-        review: { policy: controls.reviewPolicy ?? "off" },
+        review: { policy: control.reviewPolicy ?? "off" },
         cache: {
           stablePrefix: cachePlan.reusablePrefix,
           generation: contextProfile.generation,
@@ -1147,20 +1108,10 @@ export class AgentRuntime {
       });
       control.frozenContext = frozenContext;
       this.updateRunSnapshot(control, "running");
-      await this.record(session, "session.updated", { cachePlan, unread: false });
+      await this.recordRun(session, "session.updated", { cachePlan, unread: false }, effectiveRunId);
       await this.options.tokenLedger.start(engineId, effectiveRunId, session.id, cachePlan.reusablePrefix + text);
       let roomHistory: ProviderHistoryEntry[] | undefined;
       if (!control.recovery) {
-        const userMessage: AgentMessage = {
-          id: engineScopedId(engineId, "item", newId("message")),
-          engineId,
-          sessionId: session.id,
-          role: "user",
-          text,
-          createdAt: this.now(),
-          status: "completed",
-        };
-        await this.record(session, "message.user", { message: userMessage, origin, runId: effectiveRunId });
         const userHistoryEntry: ProviderHistoryEntry = {
           documentHints: documentHints(documentContext),
           id: engineScopedId(engineId, "item", newId("provider-user")),
@@ -1172,11 +1123,6 @@ export class AgentRuntime {
       }
 
       let thinkingActivityId = engineScopedId(engineId, "item", newId("thinking"));
-      const provider = engineId === "claude-code"
-        ? this.claudeCodeEngineAdapter
-        : this.registry.get(control.providerSnapshot!.providerId);
-      if (!provider) throw new Error("CLAUDE_CODE_ENGINE_ADAPTER_UNAVAILABLE");
-      if (engineId === "viniper") providerForReview = provider as ReturnType<ProviderRegistry["get"]>;
       const rawRequestHistory = roomHistory ?? projectHistory();
       const outgoingHistory = keepMemoryOutOfSystem
         ? rawRequestHistory.map((entry, idx) =>
@@ -1230,7 +1176,7 @@ export class AgentRuntime {
             assistantText += delta;
             this.options.tokenLedger.estimateOutput(engineId, effectiveRunId, assistantText);
           },
-          emit: (type, payload) => this.recordRun(session, type, attachRunId(payload, effectiveRunId), effectiveRunId),
+          emit: (type, payload) => this.recordRun(session, type, payload, effectiveRunId),
         });
         if (providerEvent.kind === "text.delta" && this.now() - lastEstimatedUsageAt >= 250) {
           lastEstimatedUsageAt = this.now();
@@ -1243,8 +1189,8 @@ export class AgentRuntime {
         status: "started",
         compositionRevision: frozenContext.composition.revision,
       }, effectiveRunId);
-      if (engineId === "claude-code") {
-        await (provider as ClaudeCodeEngineAdapter).run({
+      if (!viniperProvider) {
+        await this.claudeCodeEngineAdapter!.run({
           request: providerRequest,
           signal: control.controller.signal,
           onProviderAttempt: async (ordinal) => {
@@ -1262,23 +1208,25 @@ export class AgentRuntime {
         });
       } else {
         await this.viniperEngineAdapter.run({
-        provider: provider as ReturnType<ProviderRegistry["get"]>,
+        provider: viniperProvider,
         request: providerRequest,
         toolRegistry: this.toolRegistry,
         projectRoot: workspaceRoot,
         taskDirectory: workspaceRoot ?? session.workingDirectory,
         authorizationProjectRoot: session.projectAccess?.enabled ? session.workingDirectory : undefined,
         workspaceId,
-        commitRequested: controls.commitRequested,
+        commitRequested: control.commitRequested,
         extensionSnapshot,
         frozenRunContext: frozenContext,
         permissionPolicy: this.permissionPolicy,
         lifecycle: this.lifecycle,
         steering: this.steering,
         codeSubcallInvoker: (input) => this.executeCodeSubcall(input, {
+          provider: viniperProvider,
+          taskDirectory: workspaceRoot ?? session.workingDirectory,
           projectRoot: workspaceRoot,
           workspaceId,
-          commitRequested: controls.commitRequested,
+          commitRequested: control.commitRequested,
           providerSnapshot: frozenContext.provider,
           extensionSnapshot,
           frozenRunContext: frozenContext,
@@ -1327,9 +1275,9 @@ export class AgentRuntime {
           this.publish();
         },
         providerRetryDelayMs: (retryNumber) => 2000 * (2 ** Math.max(0, retryNumber - 1)),
-        appendHistory: (entries) => this.record(session, "provider.history.appended", { entries }),
+        appendHistory: (entries) => this.recordRun(session, "provider.history.appended", { entries }, effectiveRunId),
         emit: async (type, payload) => {
-          await this.recordRun(session, type, attachRunId(payload, effectiveRunId), effectiveRunId);
+          await this.recordRun(session, type, payload, effectiveRunId);
           const diff = type === "tool.completed" ? turnDiffFromToolPayload(payload) : undefined;
           if (diff) await this.recordRun(session, "turn.diff.updated", { runId: effectiveRunId, diff }, effectiveRunId);
           if (type === "tool.requested" || type === "interaction.requested") {
@@ -1355,23 +1303,31 @@ export class AgentRuntime {
       };
       this.updateRunSnapshot(control, "running");
       await this.recordRun(session, "run.checkpoint", { runId: effectiveRunId, phase: "provider", status: "succeeded" }, effectiveRunId);
-      if (workspaceId && this.options.workspaceService && providerForReview && providerRequest) {
-        await this.finishWorkspaceRun(
+      if (workspaceId && this.options.workspaceService && viniperProvider && providerRequest) {
+        await finishWorkspaceRun({
           session,
-          effectiveRunId,
+          runId: effectiveRunId,
           workspaceId,
-          controls.reviewPolicy ?? "off",
-          providerForReview,
-          providerRequest,
-          control.controller.signal,
-          control.frozenContext,
-        );
+          reviewPolicy: control.reviewPolicy ?? "off",
+          provider: viniperProvider,
+          request: providerRequest,
+          signal: control.controller.signal,
+          frozenContext: control.frozenContext,
+          workspaceService: this.options.workspaceService,
+          reviewService: this.options.reviewService,
+          record: (target, type, payload) => this.record(target, type, payload),
+          recordRun: (target, type, payload, targetRunId) => this.recordRun(target, type, payload, targetRunId),
+        });
       }
     } catch (error) {
       if (control.controller.signal.aborted) {
         cancelled = true;
       } else {
-        failed = true;
+        failure = runtimeErrorEnvelope(error, {
+          code: error instanceof ProviderTransportError ? `PROVIDER_${error.kind.toUpperCase()}` : "RUN_EXECUTION_FAILED",
+          phase: "provider", retryable: error instanceof ProviderTransportError,
+          engineId, sessionId: session.id, turnId: effectiveRunId,
+        });
         if (control.providerAttempt) {
           control.providerAttempt = {
             ...control.providerAttempt,
@@ -1381,118 +1337,54 @@ export class AgentRuntime {
           this.updateRunSnapshot(control, "running");
         }
         await this.recordRun(session, "run.checkpoint", { runId: effectiveRunId, phase: "provider", status: "failed" }, effectiveRunId);
-        await this.recordRun(session, "runtime.error", {
-          error: runtimeErrorEnvelope(error, {
-            code: error instanceof ProviderTransportError ? `PROVIDER_${error.kind.toUpperCase()}` : "RUN_EXECUTION_FAILED",
-            phase: "provider",
-            retryable: error instanceof ProviderTransportError,
-            engineId,
-            sessionId: session.id,
-            turnId: effectiveRunId,
-          }),
-        }, effectiveRunId);
-        await this.recordRun(session, "run.failed", {
-          runId: effectiveRunId,
-          activity: {
-            id: engineScopedId(engineId, "item", newId("error")),
-            engineId,
-            sessionId: session.id,
-            kind: "error",
-            title: `${session.selectedProviderId === "demo" ? "Demo Provider" : "Provider"} 运行失败`,
-            detail: error instanceof Error ? error.message : String(error),
-            status: "failed",
-            runId: effectiveRunId,
-            createdAt: this.now(),
-          },
-        }, effectiveRunId);
       }
     }
 
     if (providerUsage) await this.options.tokenLedger.reconcile(engineId, effectiveRunId, providerUsage);
     else await this.options.tokenLedger.finishUnreconciled(engineId, effectiveRunId);
     await this.recordTurnUsage(session, effectiveRunId, true);
+    let terminalStatus: RunStatus = cancelled ? "cancelled" : failure ? "failed" : "completed";
     await this.dispatchLifecycle(session, effectiveRunId, "run/pre-stop", {
-      status: cancelled ? "cancelled" : failed ? "failed" : "completed",
+      status: terminalStatus,
       assistantText,
     });
     if (cancelled) {
       if (assistantText) await this.recordRun(session, "message.cancelled", { messageId: assistantMessageId }, effectiveRunId);
       await this.recordRun(session, "run.cancelled", { runId: effectiveRunId }, effectiveRunId);
-    } else if (!failed) {
-      await this.recordRun(session, "message.completed", {
-        messageId: assistantMessageId,
-        text: assistantText,
-        createdAt: this.now(),
-      }, effectiveRunId);
-      if (this.catalog.getActiveSessionId() !== session.id) {
-        await this.record(session, "session.updated", { unread: true });
+    } else if (!failure) {
+      try {
+        await this.completeSuccessfulTurn(session, control, assistantMessageId, assistantText);
+      } catch (error) {
+        if (!(error instanceof EventCommitError) || !error.confirmedAbsent) throw error;
+        terminalStatus = "failed";
+        failure = { ...error.envelope, message: "本轮结束信息未能写入。请核对已有正文和工具结果。" };
       }
-      if (engineId === "viniper" && this.options.memoryService && control.memoryEnabled !== false && assistantText.trim()) {
-        try {
-          await this.options.memoryService.captureSession(
-            session.id,
-            session.projectAccess?.enabled ? session.workingDirectory : undefined,
-            assistantText.slice(0, 1_000),
-          );
-        } catch (error) {
-          // Automatic capture is a post-run convenience. Its storage failure
-          // must remain visible without stranding the completed run's slot or
-          // preventing already accepted user intents from leaving the queue.
-          await this.recordRun(session, "run.listener-failed", {
-            stage: "automatic-memory",
-            activity: {
-              id: engineScopedId(engineId, "item", newId("memory-error")),
-              engineId, sessionId: session.id, runId: effectiveRunId,
-              kind: "error", title: "自动记忆保存失败",
-              detail: error instanceof Error ? error.message : String(error),
-              status: "failed", createdAt: this.now(),
-            },
-          }, effectiveRunId);
-        }
-      }
-      // Emit terminal completion only after automatic capture has reported
-      // success or its nonfatal warning to this run's existing subscribers.
-      await this.recordRun(session, "run.completed", { runId: effectiveRunId }, effectiveRunId);
     }
-    await this.dispatchLifecycle(session, effectiveRunId, "run/completed", {
-      status: cancelled ? "cancelled" : failed ? "failed" : "completed",
-      assistantText,
-    });
-
-    this.runs.delete(effectiveRunId);
-    this.removeSessionRun(session.id, effectiveRunId);
-    const terminalStatus: RunStatus = cancelled ? "cancelled" : failed ? "failed" : "completed";
-    control.status = terminalStatus;
-    this.updateRunSnapshot(control, terminalStatus);
-    if (engineId === "viniper") this.permissionPolicy.cancelRun(effectiveRunId);
-    this.publish();
-    const completion: RunCompletion = {
-      engineId,
-      runId: effectiveRunId,
-      sessionId: session.id,
-      origin,
-      status: cancelled ? "cancelled" : failed ? "failed" : "completed",
-      assistantText,
-    };
-    const listenerResults = await Promise.allSettled(
-      [...this.completionListeners].map((listener) => Promise.resolve().then(() => listener(completion))),
-    );
-    for (const result of listenerResults) {
-      if (result.status === "fulfilled") continue;
-      await this.recordRun(session, "run.listener-failed", {
+    if (failure) {
+      await this.recordRun(session, "runtime.error", { error: failure }, effectiveRunId);
+      await this.recordRun(session, "run.failed", {
+        runId: effectiveRunId,
         activity: {
-            id: engineScopedId(engineId, "item", newId("listener-error")),
-            engineId,
-            sessionId: session.id,
+          id: engineScopedId(engineId, "item", newId("error")),
+          engineId,
+          sessionId: session.id,
           kind: "error",
-          title: "运行后续处理失败",
-          detail: result.reason instanceof Error ? result.reason.message : String(result.reason),
+          title: failure.phase === "persistence" ? "运行结束状态保存失败" : `${routing.providerId === "demo" ? "Demo Provider" : "Provider"} 运行失败`,
+          detail: failure.message,
           status: "failed",
           runId: effectiveRunId,
           createdAt: this.now(),
         },
       }, effectiveRunId);
     }
+    await this.dispatchLifecycle(session, effectiveRunId, "run/completed", {
+      status: terminalStatus,
+      assistantText,
+    });
+
+    this.releaseRun(session, control, terminalStatus);
+    await this.notifyCompletion(session, {engineId, runId: effectiveRunId, sessionId: session.id,
+      origin, status: terminalStatus, assistantText});
     const { next, remaining } = takeNextIntent(session);
     if (next) {
       await this.record(session, "queue.updated", { queue: remaining });
@@ -1520,7 +1412,108 @@ export class AgentRuntime {
     await this.drainRunQueue();
   }
 
+  private releaseRun(session: SessionSnapshot, control: RunControl, status: RunStatus): void {
+    this.runs.delete(control.runId);
+    this.removeSessionRun(session.id, control.runId);
+    control.status = status;
+    this.updateRunSnapshot(control, status);
+    if (sessionAgentEngine(session.engineId) === "viniper") this.permissionPolicy.cancelRun(control.runId);
+    this.publish();
+  }
+
+  private async notifyCompletion(session: SessionSnapshot, completion: RunCompletion): Promise<void> {
+    const listenerResults = await Promise.allSettled(
+      [...this.completionListeners].map((listener) => Promise.resolve().then(() => listener(completion))),
+    );
+    for (const result of listenerResults) {
+      if (result.status === "fulfilled") continue;
+      await this.recordRun(session, "run.listener-failed", {
+        activity: {
+          id: engineScopedId(sessionAgentEngine(session.engineId), "item", newId("listener-error")),
+          engineId: completion.engineId,
+          sessionId: session.id,
+          kind: "error",
+          title: "运行后续处理失败",
+          detail: result.reason instanceof Error ? result.reason.message : String(result.reason),
+          status: "failed",
+          runId: completion.runId,
+          createdAt: this.now(),
+        },
+      }, completion.runId);
+    }
+  }
+
+  private rememberUnconfirmedEnd(session: SessionSnapshot, control: RunControl, error: unknown, cancelled = false): void {
+    const runId = control.runId;
+    this.pendingEnds.set(runId, this.journal.pendingEnd(session, runId, error, cancelled));
+    const run = this.runSnapshots.get(runId)!;
+    this.runSnapshots.set(runId, { ...run, historyPending: true });
+  }
+
+  private async repairSessionEnds(sessionId?: string): Promise<void> {
+    for (const [runId, end] of this.pendingEnds) {
+      if (sessionId === undefined || end.terminal.sessionId === sessionId) await this.repairRunEnd(runId);
+    }
+  }
+
+  private async repairRunEnd(runId: string): Promise<void> {
+    const completion = await this.withConfirmedCatalog(async (): Promise<RunCompletion | undefined> => {
+      const end = this.pendingEnds.get(runId);
+      if (!end) return;
+      const session = this.catalog.get(end.terminal.sessionId)!;
+      const status = await this.journal.confirmEnd(session, end, receipt => this.projectReceipt(session, receipt));
+      const { historyPending: _pending, ...run } = this.runSnapshots.get(runId)!;
+      this.runSnapshots.set(runId, { ...run, status, updatedAt: this.now() });
+      this.steering.markRun(runId, status);
+      this.pendingEnds.delete(runId);
+      this.publish();
+      const answer = session.messages.filter(message => message.turnId === runId && message.role === "assistant").at(-1);
+      return {engineId:run.engineId, runId, sessionId:session.id, origin:run.origin, status, assistantText:answer?.text ?? ""};
+    });
+    if (completion) await this.notifyCompletion(this.catalog.get(completion.sessionId)!, completion);
+  }
+
+  private async completeSuccessfulTurn(session: SessionSnapshot, control: RunControl, assistantMessageId: string, assistantText: string): Promise<void> {
+    const engineId = sessionAgentEngine(session.engineId);
+    const runId = control.runId;
+    await this.recordRun(session, "message.completed", {
+      messageId: assistantMessageId,
+      text: assistantText,
+      createdAt: this.now(),
+    }, runId);
+    if (this.catalog.getActiveSessionId() !== session.id) {
+      await this.recordRun(session, "session.updated", { unread: true }, runId);
+    }
+    if (engineId === "viniper" && this.options.memoryService && control.memoryEnabled !== false && assistantText.trim()) {
+      try {
+        await this.options.memoryService.captureSession(
+          session.id,
+          session.projectAccess?.enabled ? session.workingDirectory : undefined,
+          assistantText.slice(0, 1_000),
+        );
+      } catch (error) {
+        // Automatic capture is a post-run convenience. Its storage failure
+        // must remain visible without stranding the completed run's slot or
+        // preventing already accepted user intents from leaving the queue.
+        await this.recordRun(session, "run.listener-failed", {
+          stage: "automatic-memory",
+          activity: {
+            id: engineScopedId(engineId, "item", newId("memory-error")),
+            engineId, sessionId: session.id, runId,
+            kind: "error", title: "自动记忆保存失败",
+            detail: errorMessage(error),
+            status: "failed", createdAt: this.now(),
+          },
+        }, runId);
+      }
+    }
+    // Emit terminal completion only after automatic capture has reported
+    // success or its nonfatal warning to this run's existing subscribers.
+    await this.recordRun(session, "run.completed", { runId }, runId);
+  }
+
   private registerRun(session: SessionSnapshot, control: RunControl): void {
+    this.runTasks.register(control.runId);
     this.runs.set(control.runId, control);
     const sessionRunIds = this.sessionRuns.get(session.id) ?? new Set<string>();
     sessionRunIds.add(control.runId);
@@ -1535,10 +1528,10 @@ export class AgentRuntime {
       status: control.status,
       createdAt: control.createdAt,
       updatedAt: control.createdAt,
-      ...(control.providerSnapshot ? { providerSnapshot: clone(control.providerSnapshot) } : {}),
+      ...(control.providerSnapshot ? { providerSnapshot: cloneOptionalJson(control.providerSnapshot) } : {}),
       ...(control.frozenContext ? { compositionRevision: control.frozenContext.composition.revision } : {}),
-      ...(control.routing ? { routing: clone(control.routing) } : {}),
-      ...(control.providerAttempt ? { providerAttempt: clone(control.providerAttempt) } : {}),
+      ...(control.routing ? { routing: cloneOptionalJson(control.routing) } : {}),
+      ...(control.providerAttempt ? { providerAttempt: cloneOptionalJson(control.providerAttempt) } : {}),
     });
     this.steering.markRun(control.runId, control.status);
   }
@@ -1546,21 +1539,30 @@ export class AgentRuntime {
   private async startOrQueueRun(session: SessionSnapshot, control: RunControl): Promise<boolean> {
     const engineId = sessionAgentEngine(session.engineId);
     if (this.activeRunCount(engineId) >= this.maxConcurrentRuns) {
-      if (this.pendingRunCount(engineId) >= this.maxPendingRuns) return false;
       control.status = "queued";
-      control.createdAt = control.createdAt || this.now();
+      control.queueCommitPending = true;
       this.pendingRuns.push(control);
       this.updateRunSnapshot(control, "queued", "capacity");
-      await this.recordRun(session, "run.queued", {
-        runId: control.runId,
-        origin: control.origin,
-        reason: "capacity",
-      }, control.runId);
+      try {
+        await this.recordRun(session, "run.queued", {
+          runId: control.runId, origin: control.origin, reason: "capacity", inputText: control.userText ?? control.text,
+        }, control.runId);
+      } catch (error) {
+        const index = this.pendingRuns.indexOf(control);
+        if (index >= 0) {
+          this.pendingRuns.splice(index, 1);
+          this.runs.delete(control.runId);
+          this.removeSessionRun(session.id, control.runId);
+          this.updateRunSnapshot(control, "failed");
+          this.runTasks.follow(control.runId, Promise.reject(error));
+        }
+        throw error;
+      }
+      control.queueCommitPending = false;
+      await this.drainRunQueue();
       return true;
     }
-    control.status = "running";
-    this.updateRunSnapshot(control, "running");
-    this.launchRun(session, control.text, control.origin, control, control.runId);
+    this.launchRun(session, control);
     return false;
   }
 
@@ -1578,9 +1580,7 @@ export class AgentRuntime {
         recovery: true,
       };
       this.registerRun(session, control);
-      control.status = "recovering";
-      this.updateRunSnapshot(control, "recovering");
-      this.launchRun(session, control.text, control.origin, control, control.runId);
+      await this.startOrQueueRun(session, control);
     }
   }
 
@@ -1588,7 +1588,7 @@ export class AgentRuntime {
     while (this.pendingRuns.length > 0) {
       const index = this.pendingRuns.findIndex((candidate) => {
         const engineId = this.runSnapshots.get(candidate.runId)?.engineId;
-        return engineId !== undefined && this.activeRunCount(engineId) < this.maxConcurrentRuns;
+        return !candidate.queueCommitPending && engineId !== undefined && this.activeRunCount(engineId) < this.maxConcurrentRuns;
       });
       if (index < 0) return;
       const [control] = this.pendingRuns.splice(index, 1);
@@ -1598,11 +1598,12 @@ export class AgentRuntime {
       if (!session) {
         control.status = "failed";
         this.updateRunSnapshot(control, "failed");
+        this.runs.delete(control.runId);
+        if (sessionId) this.removeSessionRun(sessionId, control.runId);
+        this.runTasks.follow(control.runId, Promise.reject(new Error("排队任务的会话已不可用")));
         continue;
       }
-      control.status = "running";
-      this.updateRunSnapshot(control, "running");
-      this.launchRun(session, control.text, control.origin, control, control.runId);
+      this.launchRun(session, control);
     }
   }
 
@@ -1641,10 +1642,10 @@ export class AgentRuntime {
       updatedAt: this.now(),
       ...(queuedReason ? { queuedReason } : {}),
       ...(queuedReason === undefined && status !== "queued" ? { queuedReason: undefined } : {}),
-      ...(control.providerSnapshot ? { providerSnapshot: clone(control.providerSnapshot) } : {}),
+      ...(control.providerSnapshot ? { providerSnapshot: cloneOptionalJson(control.providerSnapshot) } : {}),
       ...(control.frozenContext ? { compositionRevision: control.frozenContext.composition.revision } : {}),
-      ...(control.routing ? { routing: clone(control.routing) } : {}),
-      ...(control.providerAttempt ? { providerAttempt: clone(control.providerAttempt) } : {}),
+      ...(control.routing ? { routing: cloneOptionalJson(control.routing) } : {}),
+      ...(control.providerAttempt ? { providerAttempt: cloneOptionalJson(control.providerAttempt) } : {}),
     });
     this.steering.markRun(control.runId, status);
   }
@@ -1679,7 +1680,7 @@ export class AgentRuntime {
     this.turnUsageProjection.set(runId, { signature, projectedAt: now });
     await this.recordRun(session, "turn.usage.updated", {
       runId,
-      usage: clone(record.usage),
+      usage: cloneOptionalJson(record.usage),
       status: record.status,
       source: record.usage.source,
       updatedAt: record.updatedAt,
@@ -1698,182 +1699,29 @@ export class AgentRuntime {
   }
 
   private async loadProjectInstructions(session: SessionSnapshot, workingDirectory = session.workingDirectory): Promise<ProjectInstructionSnapshot> {
-    const snapshot = session.projectAccess?.enabled === true
-      ? this.options.instructionLoader
-        ? await this.options.instructionLoader.loadForRun(workingDirectory)
-        : {
-            status: {
-              status: "missing" as const,
-              canonicalPath: "AGENTS.md",
-              revision: "missing",
-              bytes: 0,
-              message: "AGENTS.md 未设置。",
-              loadedAt: this.now(),
-            },
-          }
-      : {
-          status: {
-            status: "missing" as const,
-            canonicalPath: "AGENTS.md",
-            revision: "missing",
-            bytes: 0,
-            message: "未打开项目；AGENTS.md 未设置且未读取。",
-            loadedAt: this.now(),
-          },
-        };
-    const changed = Boolean(
-      session.projectInstructions
-      && session.projectInstructions.revision !== snapshot.status.revision,
-    );
-    const cachePlan = changed
-      ? { ...session.cachePlan, profileGeneration: session.cachePlan.profileGeneration + 1 }
-      : session.cachePlan;
-    await this.record(session, "session.updated", {
-      projectInstructions: snapshot.status,
-      ...(changed ? { cachePlan } : {}),
+    return loadSessionProjectInstructions({
+      session,
+      workingDirectory,
+      instructionLoader: this.options.instructionLoader,
+      now: this.now,
+      record: (target, type, payload) => this.record(target, type, payload),
     });
-    return snapshot;
-  }
-
-  private async finishWorkspaceRun(
-    session: SessionSnapshot,
-    runId: string,
-    workspaceId: string,
-    reviewPolicy: ReviewPolicy,
-    provider: ReturnType<ProviderRegistry["get"]>,
-    request: ProviderRequest,
-    signal: AbortSignal,
-    frozenContext?: FrozenRunContext,
-  ): Promise<void> {
-    const workspaceService = this.options.workspaceService;
-    if (!workspaceService) return;
-    const facts = workspaceFacts(session, runId);
-    if (facts.ownedPaths.length) await workspaceService.recordOwnedPaths(workspaceId, facts.ownedPaths);
-    await workspaceService.markCheckResult(workspaceId, facts.checksPassed, facts.changed ? "本 run 已记录项目变更。" : undefined);
-    await this.recordRun(session, "workspace.updated", {
-      workspaceId,
-      runId,
-      changed: facts.changed,
-      checksPassed: facts.checksPassed,
-      ownedPaths: facts.ownedPaths,
-    }, runId);
-
-    if (!this.options.reviewService?.shouldRun(reviewPolicy, { changed: facts.changed })) return;
-    await this.recordRun(session, "review.started", { workspaceId, runId, policy: reviewPolicy, round: 1 }, runId);
-    await this.recordRun(session, "run.checkpoint", { runId, phase: "review", status: "started" }, runId);
-    let result;
-    try {
-      const reviewContext = frozenContext ?? request.frozenRunContext;
-      const reviewProviderSnapshot = reviewContext?.provider ?? {
-        providerId: request.profileId,
-        profileId: request.profileId,
-        modelId: request.selectedModel,
-        permissionMode: request.permissionMode,
-        tools: request.tools,
-        cachePlan: request.cachePlan,
-        contextProfile: request.contextProfile,
-      } satisfies FrozenProviderSnapshot;
-      const frozenReviewTools = reviewContext?.toolDescriptors ?? request.tools;
-      result = await this.options.reviewService.run({
-        policy: reviewPolicy,
-        changed: facts.changed,
-        round: 1,
-        frozenProvider: clone(reviewProviderSnapshot),
-        evidence: facts.evidence,
-        execute: async ({ allowedToolNames, evidence }) => {
-          const reviewTools = frozenReviewTools.filter((tool) => allowedToolNames.some((name) => name === tool.name && tool.readOnly));
-          const reviewHistory: ProviderHistoryEntry[] = [{
-            id: newId("review-user"),
-            role: "user",
-            items: [{ type: "text", text: `只读审查本 run 的受管证据：${JSON.stringify(evidence)}。第一行只输出 PASS、ISSUES 或 UNPROVEN。` }],
-          }];
-          let text = "";
-          let usage: TokenUsage | undefined;
-          for await (const event of provider.stream({
-            ...request,
-            profileId: reviewProviderSnapshot.profileId,
-            selectedModel: reviewProviderSnapshot.modelId,
-            permissionMode: reviewProviderSnapshot.permissionMode ?? request.permissionMode,
-            history: reviewHistory,
-            tools: reviewTools,
-            frozenRunContext: reviewContext,
-          }, signal)) {
-            if (event.kind === "text.delta") text += event.text;
-            if (event.kind === "usage.completed") usage = addProviderUsage(usage, event.usage);
-          }
-          return {
-            text,
-            ...(usage ? { usage: { input: usage.input, output: usage.output, total: usage.total } } : {}),
-            cache: usage ? { hit: usage.cacheHitInput, miss: usage.cacheMissInput } : undefined,
-          };
-        },
-      });
-      await workspaceService.markReviewResult(workspaceId, result.outcome);
-      await this.recordRun(session, "review.completed", { workspaceId, runId, result }, runId);
-      await this.recordRun(session, "run.checkpoint", { runId, phase: "review", status: "succeeded" }, runId);
-      if (workspaceService.canAutoCommit(workspaceId)) {
-        const committed = await workspaceService.commitIsolated(workspaceId, `完成 ${session.title} 的受管任务`, facts.ownedPaths);
-        await this.record(session, "workspace.updated", { workspaceId, autoCommit: committed });
-      }
-    } catch (error) {
-      await this.recordRun(session, "review.failed", {
-        workspaceId,
-        runId,
-        detail: error instanceof Error ? error.message : String(error),
-      }, runId);
-      await this.recordRun(session, "run.checkpoint", { runId, phase: "review", status: "failed" }, runId);
-    }
   }
 
   private async record(session: SessionSnapshot, type: RuntimeEventType, payload: unknown): Promise<void> {
-    const engineId = sessionAgentEngine(session.engineId);
-    const turnId = runIdFromEventPayload(payload);
-    const rawItemId = itemIdFromEvent(type, payload);
-    const itemId = rawItemId
-      ? engineScopeOf(rawItemId) ? rawItemId : engineScopedId(engineId, "item", rawItemId)
-      : undefined;
-    const event: RuntimeEvent = {
-      id: engineScopedId(engineId, "event", newId("event")),
-      engineId,
-      sessionId: session.id,
-      threadId: session.id,
-      ...(turnId ? { turnId } : {}),
-      ...(itemId ? { itemId } : {}),
-      type,
-      timestamp: this.now(),
-      payload,
-    };
-    const task = this.persistChain.then(async () => {
-      const delta = ["message.delta", "thinking.delta", "provider.activity", "turn.usage.updated"].includes(type);
-      let receipt;
-      if (delta && this.options.persistence.commitDeltaEvent) {
-        receipt = await this.options.persistence.commitDeltaEvent(event);
-      } else {
-        // The journal is committed separately and the store checks event IDs
-        // transactionally. The projected snapshot only needs the reduced state.
-        const projected = clone({ ...session, events: [] as RuntimeEvent[] });
-        applyRuntimeEvent(projected, event);
-        receipt = await this.options.persistence.commitEvent(event, this.serialize(projected, true));
-      }
-      if (!receipt.duplicate) {
-        applyRuntimeEvent(session, receipt.event);
-        for (const listener of this.eventListeners) listener(clone(receipt.event));
-      }
+    if (this.pendingEnds.size) await this.repairSessionEnds(session.id);
+    const event = this.journal.event(session, type, payload);
+    await this.withConfirmedCatalog(async () => {
+      if (this.catalog.get(session.id) !== session) throw new Error("会话已删除。");
+      this.projectReceipt(session, await this.journal.commit(session, event));
       this.publish();
-    }).catch((error) => {
-      const envelope = runtimeErrorEnvelope(error, {
-        code: "RUNTIME_EVENT_COMMIT_FAILED",
-        phase: "persistence",
-        retryable: false,
-        engineId,
-        sessionId: session.id,
-        ...(turnId ? { turnId } : {}),
-        ...(itemId ? { itemId } : {}),
-      });
-      throw Object.assign(new Error(envelope.message), { envelope });
     });
-    this.persistChain = task.catch(() => undefined);
-    await task;
+  }
+
+  private projectReceipt(session: SessionSnapshot, receipt: RuntimeCommitReceipt): void {
+    if (applyRuntimeReceipt(session, receipt)) {
+      for (const listener of this.eventListeners) this.notifyObserver("event", listener, cloneOptionalJson(receipt.event));
+    }
   }
 
   private async recordSteeringReceipt(receipt: SteeringReceipt): Promise<void> {
@@ -1900,7 +1748,7 @@ export class AgentRuntime {
 
   private async executeCodeSubcall(
     input: CodeSubcallInput,
-    base: Pick<ToolExecutionContext, "projectRoot" | "workspaceId" | "commitRequested" | "providerSnapshot" | "extensionSnapshot" | "frozenRunContext">,
+    base: { provider: ReturnType<ProviderRegistry["get"]> } & Pick<ToolExecutionContext, "taskDirectory" | "projectRoot" | "workspaceId" | "commitRequested" | "providerSnapshot" | "extensionSnapshot" | "frozenRunContext">,
   ): Promise<CodeSubcallResult> {
     if (input.toolName === "run_code") return { text: "Code Mode 不允许嵌套 run_code。", isError: true };
     const session = this.catalog.get(input.sessionId);
@@ -1914,7 +1762,7 @@ export class AgentRuntime {
       callId: input.callId,
       parentCallId: input.parentCallId,
       name: input.toolName,
-      arguments: clone(input.input),
+      arguments: cloneOptionalJson(input.input),
       argumentsText: JSON.stringify(input.input),
       protocolItemId: input.callId,
     };
@@ -1926,13 +1774,15 @@ export class AgentRuntime {
         selectedModel: providerSnapshot.modelId,
         permissionMode: providerSnapshot.permissionMode ?? "ask",
         history: [],
-        tools: clone(frozenTools),
-        cachePlan: clone(providerSnapshot.cachePlan),
-        contextProfile: clone(providerSnapshot.contextProfile),
+        tools: cloneOptionalJson(frozenTools),
+        cachePlan: cloneOptionalJson(providerSnapshot.cachePlan),
+        contextProfile: cloneOptionalJson(providerSnapshot.contextProfile),
         reasoning: providerSnapshot.reasoning,
         frozenRunContext: base.frozenRunContext,
       },
       toolRegistry: this.toolRegistry,
+      provider: base.provider,
+      taskDirectory: base.taskDirectory,
       projectRoot: base.projectRoot,
       authorizationProjectRoot: base.projectRoot,
       workspaceId: base.workspaceId,
@@ -1948,7 +1798,7 @@ export class AgentRuntime {
       artifactService: this.options.artifactService,
       runId: input.runId,
       emit: async (type, payload) => {
-        await this.recordRun(session, type, attachRunId(payload, input.runId), input.runId);
+        await this.recordRun(session, type, payload, input.runId);
       },
     }, frozenTools);
     return {
@@ -1957,239 +1807,83 @@ export class AgentRuntime {
     };
   }
 
-  private serialize(projected?: SessionSnapshot, shallowUnchanged = false) {
-    return {
-      schemaVersion: 3 as const,
-      productVersion: PRODUCT_VERSION,
-      activeSessionId: this.catalog.getActiveSessionId(),
-      sessions: this.catalog.values().map(session => {
-        const useProjection = projected?.id === session.id;
-        const { events: _journal, ...persisted } = useProjection ? projected : session;
-        return useProjection || shallowUnchanged ? persisted : clone(persisted);
-      }),
-    };
+  private async confirmCatalog(): Promise<void> {
+    const confirmed = await this.catalog.confirmChanges(this.options.persistence);
+    if (confirmed) {
+      this.catalog = confirmed;
+      this.publish();
+    }
   }
 
-  private async persistSnapshot(): Promise<void> {
-    const payload = this.serialize();
-    const task = this.persistChain.then(() => this.options.persistence.saveSnapshot(payload));
-    this.persistChain = task.catch(() => undefined);
-    await task;
+  private withConfirmedCatalog<T>(write: () => Promise<T>): Promise<T> {
+    return this.persistenceWrites.run(async () => {
+      if (this.catalog.confirmationPending) await this.confirmCatalog();
+      return write();
+    });
+  }
+
+  private async editCatalog<T>(edit: (draft: SessionCatalog) => T, markSelectedRead = false): Promise<T> {
+    const store = this.options.persistence;
+    for (;;) {
+      const attempt = await this.withConfirmedCatalog(async (): Promise<{value: T} | {repair: string[]}> => {
+        const draft = this.catalog.fork();
+        const result = edit(draft);
+        const selected = markSelectedRead && result ? draft.get(draft.getActiveSessionId()) : undefined;
+        const change = draft.changesFrom(this.catalog);
+        if (!selected?.unread && !change.added.length && !change.removed.length
+            && change.activeSessionId === this.catalog.getActiveSessionId()) return {value: result};
+
+        const repair = [...this.pendingEnds].filter(([, end]) => {
+          const owner = end.terminal.sessionId;
+          return !store.commitCatalog || change.removed.includes(owner) || (selected?.unread && selected.id === owner);
+        }).map(([id]) => id);
+        if (repair.length) return {repair};
+
+        if (selected?.unread) {
+          const event = this.journal.event(selected, "session.updated", { unread: false });
+          const receipt = await this.journal.commit(selected, event, draft);
+          this.catalog = draft;
+          this.projectReceipt(selected, receipt);
+        } else {
+          await this.catalog.saveDraft(store, draft, change);
+          this.catalog = draft;
+        }
+        this.publish();
+        return {value: result};
+      });
+      if ("value" in attempt) return attempt.value;
+      // Completion callbacks can themselves use this writer.
+      for (const runId of attempt.repair) await this.repairRunEnd(runId);
+    }
+  }
+
+  private notifyObserver<Args extends unknown[]>(channel: ObserverChannel, listener: (...args: Args) => unknown, ...args: Args): void {
+    try {
+      const result = listener(...args);
+      if (result instanceof Promise) void result.catch(() => this.warnObserver(channel, listener));
+    } catch {
+      this.warnObserver(channel, listener);
+    }
+  }
+
+  private warnObserver(channel: ObserverChannel, listener: object): void {
+    if (this.warnedObservers.has(listener)) return;
+    this.warnedObservers.add(listener);
+    try {
+      if (this.options.reportObserverFailure) {
+        this.options.reportObserverFailure(channel);
+        return;
+      }
+    } catch { /* The diagnostic sink must not alter the committed event. */ }
+    console.warn(`Viniper runtime observer failed (${channel})`);
   }
 
   private publish(): void {
-    for (const listener of this.changeListeners) listener();
+    for (const listener of this.changeListeners) this.notifyObserver("change", listener);
     if (this.listeners.size === 0) return;
     const snapshot = this.snapshot();
-    for (const listener of this.listeners) listener(snapshot);
+    for (const listener of this.listeners) this.notifyObserver("snapshot", listener, snapshot);
   }
-}
-
-function addProviderUsage(current: TokenUsage | undefined, next: TokenUsage): TokenUsage {
-  if (!current) return clone(next);
-  return {
-    input: current.input + next.input,
-    cacheHitInput: addOptional(current.cacheHitInput, next.cacheHitInput),
-    cacheMissInput: addOptional(current.cacheMissInput, next.cacheMissInput),
-    cacheWriteInput: addOptional(current.cacheWriteInput, next.cacheWriteInput),
-    output: current.output + next.output,
-    reasoning: current.reasoning + next.reasoning,
-    toolUse: current.toolUse + next.toolUse,
-    total: current.total + next.total,
-    ...(current.promptMs != null || next.promptMs != null ? { promptMs: (current.promptMs ?? 0) + (next.promptMs ?? 0) } : {}),
-    ...(current.outputMs != null || next.outputMs != null ? { outputMs: (current.outputMs ?? 0) + (next.outputMs ?? 0) } : {}),
-    source: "provider",
-  };
-}
-
-function buildReviewExecutionPlan(runId: string) {
-  return {
-    id: `review-plan-${runId}`,
-    checkpointId: "inspect",
-    steps: [
-      { id: "inspect", title: "检查当前项目状态与必要上下文", status: "in_progress" as const },
-      { id: "execute", title: "执行计划内且风险审核通过的项目动作", status: "pending" as const },
-      { id: "verify", title: "核对产物、工具结果与完成条件", status: "pending" as const },
-    ],
-  };
-}
-
-function turnDiffFromToolPayload(payload: unknown): RuntimeTurnDiffSnapshot | undefined {
-  const presentation = (payload as { presentation?: Record<string, unknown> })?.presentation;
-  const kind = typeof presentation?.kind === "string" ? presentation.kind : "";
-  if (!["project-change", "project-diff", "project-restore"].includes(kind)) return undefined;
-  const paths = Array.isArray(presentation?.paths)
-    ? presentation.paths.filter((path): path is string => typeof path === "string")
-    : [];
-  const patch = typeof presentation?.patch === "string" ? presentation.patch : undefined;
-  const stats = patch ? patchStatsByPath(patch) : new Map<string, { additions: number; deletions: number }>();
-  const fallback = patch ? countPatchLines(patch) : { additions: 0, deletions: 0 };
-  const files = paths.map((path) => ({
-    path,
-    ...(stats.get(path.replaceAll("\\", "/")) ?? (paths.length === 1 ? fallback : { additions: 0, deletions: 0 })),
-  }));
-  return {
-    summary: typeof presentation?.summary === "string" ? presentation.summary : `${files.length} 个文件已更新`,
-    files,
-    ...(patch ? { patch } : {}),
-    ...(presentation?.patchTruncated === true ? { truncated: true } : {}),
-    ...(typeof presentation?.artifactId === "string" ? { artifactId: presentation.artifactId } : {}),
-  };
-}
-
-function patchStatsByPath(patch: string): Map<string, { additions: number; deletions: number }> {
-  const stats = new Map<string, { additions: number; deletions: number }>();
-  let current: string | undefined;
-  for (const line of patch.split(/\r?\n/u)) {
-    if (line.startsWith("+++ ")) {
-      current = line.slice(4).replace(/^b\//u, "").trim();
-      if (current !== "/dev/null" && !stats.has(current)) stats.set(current, { additions: 0, deletions: 0 });
-      continue;
-    }
-    if (!current || current === "/dev/null") continue;
-    const entry = stats.get(current)!;
-    if (line.startsWith("+") && !line.startsWith("+++")) entry.additions += 1;
-    if (line.startsWith("-") && !line.startsWith("---")) entry.deletions += 1;
-  }
-  return stats;
-}
-
-function countPatchLines(patch: string): { additions: number; deletions: number } {
-  let additions = 0;
-  let deletions = 0;
-  for (const line of patch.split(/\r?\n/u)) {
-    if (line.startsWith("+") && !line.startsWith("+++")) additions += 1;
-    if (line.startsWith("-") && !line.startsWith("---")) deletions += 1;
-  }
-  return { additions, deletions };
-}
-
-function workspaceFacts(session: SessionSnapshot, runId: string): {
-  changed: boolean;
-  checksPassed: boolean;
-  ownedPaths: string[];
-  evidence: Array<{ kind: string; summary: string; relativePaths?: string[] }>;
-} {
-  const owned = new Set<string>();
-  const evidence: Array<{ kind: string; summary: string; relativePaths?: string[] }> = [];
-  let changed = false;
-  let checksPassed = false;
-  for (const event of session.events) {
-    if (!["tool.completed", "tool.failed", "tool.cancelled"].includes(event.type)) continue;
-    const payload = event.payload as { runId?: string; presentation?: Record<string, unknown>; result?: string };
-    if (payload.runId && payload.runId !== runId) continue;
-    const presentation = payload.presentation;
-    if (!presentation) continue;
-    const paths = Array.isArray(presentation.paths)
-      ? presentation.paths.filter((path): path is string => typeof path === "string")
-      : [];
-    const kind = typeof presentation.kind === "string" ? presentation.kind : "tool";
-    const action = typeof presentation.action === "string" ? presentation.action : "";
-    if (kind === "project-change" && event.type === "tool.completed" && !["diff", "restore"].includes(action)) {
-      changed = true;
-      for (const path of paths) owned.add(path.replaceAll("\\", "/"));
-    }
-    if (kind === "terminal-run" && event.type === "tool.completed") {
-      const status = presentation.status;
-      const purpose = presentation.purpose;
-      if (status === "completed" && ["test", "build", "lint", "typecheck"].includes(String(purpose))) checksPassed = true;
-    }
-    evidence.push({
-      kind,
-      summary: typeof payload.result === "string" ? payload.result.slice(0, 1000) : kind,
-      ...(paths.length ? { relativePaths: paths } : {}),
-    });
-  }
-  return { changed, checksPassed, ownedPaths: [...owned], evidence: evidence.slice(-32) };
-}
-
-function normalizeRuntimeEvent(event: RuntimeEvent, engineId: AgentEngineId, sessionId: string): RuntimeEvent {
-  const turnId = event.turnId ?? runIdFromEventPayload(event.payload);
-  const rawItemId = event.itemId ?? itemIdFromEvent(event.type, event.payload);
-  const itemId = rawItemId
-    ? engineScopeOf(rawItemId) ? rawItemId : engineScopedId(engineId, "item", rawItemId)
-    : undefined;
-  return {
-    ...event,
-    engineId: event.engineId ?? engineId,
-    sessionId,
-    threadId: event.threadId ?? sessionId,
-    ...(turnId ? { turnId } : {}),
-    ...(itemId ? { itemId } : {}),
-  };
-}
-
-function runIdFromEventPayload(payload: unknown): string | undefined {
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
-  const runId = (payload as Record<string, unknown>).runId;
-  return typeof runId === "string" && runId ? runId : undefined;
-}
-
-function itemIdFromEvent(type: RuntimeEventType, payload: unknown): string | undefined {
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
-  const value = payload as Record<string, unknown>;
-  const message = value.message && typeof value.message === "object" ? value.message as Record<string, unknown> : undefined;
-  const candidate = value.activityId ?? value.messageId ?? value.approvalId ?? value.itemId ?? value.id ?? message?.id;
-  if (typeof candidate === "string" && candidate) return candidate;
-  if (["plan.updated", "turn.diff.updated", "turn.usage.updated", "runtime.error"].includes(type)) {
-    const runId = runIdFromEventPayload(payload);
-    return runId ? `${type}:${runId}` : undefined;
-  }
-  return undefined;
-}
-
-function addOptional(left: number | null, right: number | null): number | null {
-  return left === null || right === null ? null : left + right;
-}
-
-function clone<T>(value: T): T {
-  if (value === undefined) return value;
-  return JSON.parse(JSON.stringify(value)) as T;
-}
-
-function samePath(left: string, right: string): boolean {
-  return process.platform === "win32"
-    ? left.toLocaleLowerCase("en-US") === right.toLocaleLowerCase("en-US")
-    : left === right;
-}
-
-function isProjectScopedTool(name: string): boolean {
-  return name.startsWith("project.")
-    || name.startsWith("terminal.")
-    || name.startsWith("git.")
-    || name.startsWith("workspace.")
-    || name.startsWith("review.");
-}
-
-function unfinishedRunEntries(session: SessionSnapshot): Array<{ runId: string; text: string; origin: IntentOrigin; createdAt: number }> {
-  const entries = new Map<string, { runId: string; text: string; origin: IntentOrigin; createdAt: number }>();
-  for (const event of session.events) {
-    const payload = event.payload as Record<string, unknown>;
-    if (event.type === "run.started" && typeof payload.runId === "string") {
-      const origin = isIntentOrigin(payload.origin) ? payload.origin : { kind: "user" as const };
-      entries.set(payload.runId, {
-        runId: payload.runId,
-        text: typeof payload.inputText === "string" ? payload.inputText : "",
-        origin,
-        createdAt: event.timestamp,
-      });
-    } else if (event.type === "message.user" && typeof payload.runId === "string") {
-      const current = entries.get(payload.runId);
-      const message = payload.message as Record<string, unknown> | undefined;
-      if (current && !current.text && typeof message?.text === "string") current.text = message.text;
-    } else if (["run.completed", "run.cancelled", "run.failed"].includes(event.type) && typeof payload.runId === "string") {
-      entries.delete(payload.runId);
-    }
-  }
-  const active = new Set(session.activeRunIds ?? (session.activeRunId ? [session.activeRunId] : []));
-  return [...entries.values()].filter((entry) => active.size === 0 || active.has(entry.runId)).filter((entry) => Boolean(entry.text.trim()));
-}
-
-function isIntentOrigin(value: unknown): value is IntentOrigin {
-  return value !== null
-    && typeof value === "object"
-    && (value as { kind?: unknown }).kind !== undefined
-    && ["user", "delegation", "scheduler"].includes(String((value as { kind: unknown }).kind));
 }
 
 function attachRunId(payload: unknown, runId: string): unknown {

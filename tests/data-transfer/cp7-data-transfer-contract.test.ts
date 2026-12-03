@@ -1,3 +1,4 @@
+import { NodeTransferFiles } from "../../src/platform/filesystem/node-transfer-files";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -12,7 +13,7 @@ test("CP7 ordinary archive is non-secret, versioned, relative, and failed import
   try {
     let merges = 0;
     const service = new DataTransferService({
-      dataRoot: root,
+      files: new NodeTransferFiles(root),
       repository: {
         exportData: async () => ({
           sessions: [{ id: "s1", title: "本地会话" }],
@@ -52,6 +53,7 @@ test("CP7 credential bundle selects entries and rejects wrong password/corrupt p
     const values = new Map([["provider.demo", "fixture-secret"], ["provider.other", "other-secret"]]);
     let writes = 0;
     const service = new CredentialBundleService({
+      files: new NodeTransferFiles(root),
       vault: {
         listPortable: async () => [...values.keys()].map((id) => ({ id, label: id, configured: true })),
         read: async (id: string) => values.get(id) ?? undefined,
@@ -71,4 +73,26 @@ test("CP7 credential bundle selects entries and rejects wrong password/corrupt p
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("confirmed import previews and merges one validated staged dataset", async () => {
+  let reads = 0;
+  let previewed: unknown;
+  const files = new NodeTransferFiles(process.cwd());
+  files.readStaged = async () => {
+    reads++;
+    return JSON.stringify({ manifest: { format: "viniper-harness-archive", schemaVersion: 1 }, data: { sessions: [{ id: "one" }] } });
+  };
+  const service = new DataTransferService({
+    files,
+    repository: {
+      exportData: async () => ({}),
+      previewMerge: async data => { previewed = data; return { additions: 1, conflicts: [] }; },
+      merge: async data => { assert.equal(data, previewed); },
+    },
+  });
+  const preview = await service.mergeImport("example", true);
+  assert.equal(reads, 1);
+  assert.equal(preview.additions, 1);
+  await assert.rejects(files.discardStaged("not a staging id"), /ARCHIVE_STAGING_ID_INVALID/u);
 });

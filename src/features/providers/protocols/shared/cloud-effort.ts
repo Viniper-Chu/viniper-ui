@@ -1,5 +1,5 @@
 // Only distinct levels documented for these model IDs on their official endpoints.
-// The desktop catalog is generated from these same rows in copy-assets.mjs.
+// The desktop catalog is generated from these same rows in build.mjs.
 type EffortGroup = { models: string[]; levels: string[]; default: string };
 const basic = ["low", "medium", "high"];
 const extended = [...basic, "xhigh"];

@@ -7,8 +7,8 @@ import { SessionQuery, SessionQueryResult } from "../../core/session-query-contr
 import { MemoryCreateInput } from "../../core/memory-contracts";
 import { SmartRoutingStrategy } from "../../core/routing-contracts";
 import { StagedExtensionPackage } from "../../core/extension-contracts";
-import { ExtensionStageInput } from "../../features/extensions/extension-package-manager";
-import { ArchiveScope, DiagnosticPreview, ProductSettingsSnapshot, UpdateChannel } from "../../core/cp7-contracts";
+import { ExtensionStageInput } from "../../core/extension-contracts";
+import { ArchiveScope, DEFAULT_PRODUCT_SETTINGS, DiagnosticPreview, ProductSettingsSnapshot, UpdateChannel } from "../../core/cp7-contracts";
 import { ScheduleDraft } from "../../core/scheduler-contracts";
 import { ProviderEnabledCapabilities } from "../../core/provider-contracts";
 import { LocalModelRegistration } from "../../core/local-model-contracts";
@@ -315,12 +315,7 @@ export function createCliApplicationPort(service: CliInjectableApplicationServic
     checkUpdates: (channel) => service.checkUpdates?.(channel) ?? Promise.resolve({ status: "unavailable", officialSourceConfigured: false }),
     downloadUpdate: () => service.downloadUpdate?.() ?? Promise.resolve({ status: "unavailable", officialSourceConfigured: false }),
     confirmUpdateInstall: () => service.confirmUpdateInstall?.() ?? Promise.resolve({ status: "unavailable", officialSourceConfigured: false }),
-    getProductSettings: () => Promise.resolve(service.getProductSettings?.() ?? {
-      closeBehavior: "ask", maxConcurrentRuns: 3, notificationsEnabled: true, soundEnabled: false,
-      retentionDays: "never", memoryWarningRatio: 0.8, memoryStaleDays: 90, diagnosticsConsent: false,
-      providerNetworkMode: "system", providerStatusVisible: true, localModelsEnabled: true,
-      localModelConcurrency: 1, updateChannel: "preview", geminiServerStateEnabled: false,
-    }),
+    getProductSettings: () => Promise.resolve(service.getProductSettings?.() ?? { ...DEFAULT_PRODUCT_SETTINGS }),
     setProductSetting: (key, value) => service.setProductSetting?.(key, value) ?? Promise.reject(new Error("设置服务不可用。")),
     getLspSnapshot: () => Promise.resolve(service.getLspSnapshot?.() ?? { explicit: false, provider: "unavailable", status: "unavailable" }),
     navigateLsp: (input) => service.navigateLsp?.(input) ?? Promise.reject(new Error("语义导航服务不可用。")),

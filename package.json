@@ -5,18 +5,20 @@
   "description": "Viniper — focused local Agent workspace",
   "main": "resources/viniper-ui/desktop/main.js",
   "scripts": {
+    "architecture": "node scripts/architecture-map.mjs",
     "typecheck": "tsc --noEmit",
-    "build": "node scripts/clean-dist.mjs && tsc && node scripts/copy-assets.mjs",
-    "test": "npm run build && node scripts/run-tests.mjs",
+    "build": "node scripts/build.mjs",
+    "test:architecture": "node scripts/run-tests.mjs --architecture --build",
+    "test": "node scripts/run-tests.mjs --build",
     "start": "npm run build && electron resources/viniper-ui/desktop/main.js",
     "setup:electron": "node node_modules/electron/install.js",
     "setup:macos-signing": "node scripts/setup-macos-signing.mjs",
-    "package:macos": "npm run build && node scripts/package-macos.mjs",
+    "package:macos": "node scripts/package-macos.mjs --build",
     "install:macos": "node scripts/install-macos.mjs --launch",
     "cli": "node scripts/run-cli.mjs",
-    "package:portable": "npm run build && node scripts/package-portable.mjs",
-    "package:windows-preview": "npm run build && node scripts/package-windows-preview.mjs",
-    "package:windows-stable": "npm run build && node scripts/package-windows-stable.mjs"
+    "package:portable": "node scripts/package-portable.mjs --build",
+    "package:windows-preview": "node scripts/package-windows-preview.mjs --build",
+    "package:windows-stable": "node scripts/package-windows-stable.mjs --build"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

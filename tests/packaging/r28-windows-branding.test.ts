@@ -4,7 +4,6 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promi
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
-import { runInNewContext } from "node:vm";
 
 const root = process.cwd();
 const desktopRoot = join(root, "resources", "viniper-ui", "desktop");
@@ -13,14 +12,9 @@ const peFixtureRoot = join(root, "codex", "运行残留", "windows-resource-fixt
 const peExecutable = process.env.VINIPER_WINDOWS_EXE_FIXTURE || (process.platform === "win32"
   ? join(root, "node_modules", "electron", "dist", "electron.exe") : join(peFixtureRoot, "electron.exe"));
 
-async function brandingFunction(lane: string, reader = readFile, requireFactory = createRequire) {
-  const source = await readFile(join(root, "scripts", `package-windows-${lane}.mjs`), "utf8");
-  const start = source.lastIndexOf("async function brandWindowsExecutable(");
-  assert.ok(start > 0, "packaging must explicitly brand a prepackaged executable");
-  return runInNewContext(`${source.slice(start)}; brandWindowsExecutable`, {
-    createRequire: requireFactory, readFile: reader, writeFile, Buffer, join, repositoryRoot: root, desktopRoot,
-  }) as (executable: string, version: string) => Promise<void>;
-}
+const { brandWindowsExecutable } = createRequire(__filename)(join(root, "scripts/lib/windows-branding.mjs")) as {
+  brandWindowsExecutable(executable: string, version: string, editorPackage?: string): Promise<void>;
+};
 
 test("R28 both Windows lanes brand the shared stage before portable and NSIS", async () => {
   for (const lane of lanes) {
@@ -33,14 +27,8 @@ test("R28 both Windows lanes brand the shared stage before portable and NSIS", a
   }
 });
 
-test("R28 resource-editor errors abort packaging instead of delivering Electron branding", async () => {
-  for (const lane of lanes) {
-    // This test covers failure propagation, independent of a Windows-only
-    // packager being installed on the machine running the test suite.
-    const stubRequire = (() => () => ({ NtExecutable: {}, NtExecutableResource: {}, Resource: {}, Data: {} })) as unknown as typeof createRequire;
-    const brand = await brandingFunction(lane, (async () => { throw new Error("editor read failed"); }) as typeof readFile, stubRequire);
-    await assert.rejects(() => brand("candidate.exe", "1.8.0"), /editor read failed/u);
-  }
+test("R28 executable read errors abort packaging instead of delivering Electron branding", async () => {
+  await assert.rejects(() => brandWindowsExecutable(join(peFixtureRoot, "missing-input.exe"), "1.8.0"), { code: "ENOENT" });
 });
 
 test("R28 real Windows PE file metadata and icon bytes match the existing brand (resource inspection, no EXE execution)", {
@@ -60,8 +48,7 @@ test("R28 real Windows PE file metadata and icon bytes match the existing brand 
   try {
     for (const lane of lanes) {
       await copyFile(peExecutable, executable);
-      const brand = await brandingFunction(lane, readFile, (() => require) as typeof createRequire);
-      await brand(executable, version);
+      await brandWindowsExecutable(executable, version, join(process.platform === "win32" ? desktopRoot : peFixtureRoot, "package.json"));
       const entries = NtExecutableResource.from(NtExecutable.from(await readFile(executable))).entries;
       const versions = Resource.VersionInfo.fromEntries(entries);
       assert.equal(versions.length, 1);
